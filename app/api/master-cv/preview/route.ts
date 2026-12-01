@@ -5,7 +5,11 @@ import {
   convertDocxToPdf,
   PdfConverterNotConfiguredError,
 } from '@/lib/docx-to-pdf';
-import { getActiveMasterCv } from '@/lib/master-cv-store';
+import {
+  getMasterCvForLanguage,
+  MissingLanguageTemplateError,
+  normalizeMasterCvLanguage,
+} from '@/lib/master-cv-store';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -18,16 +22,13 @@ export async function GET(request: Request) {
 
     const { searchParams } = new URL(request.url);
     const format = searchParams.get('format');
-    const { profile } = await getActiveMasterCv();
+    const language = normalizeMasterCvLanguage(searchParams.get('language'));
+    const forceLiveSync = searchParams.get('live') === '1';
 
-    if (!profile?.original_file_base64) {
-      return NextResponse.json(
-        { error: 'No original .docx template is uploaded yet.' },
-        { status: 400 },
-      );
-    }
-
-    const docxBuffer = Buffer.from(profile.original_file_base64, 'base64');
+    const { profile, docxBuffer } = await getMasterCvForLanguage(language, {
+      forceLiveSync,
+    });
+    const langTag = language.toUpperCase();
 
     if (format === 'docx') {
       return new Response(new Uint8Array(docxBuffer), {
@@ -35,16 +36,15 @@ export async function GET(request: Request) {
         headers: {
           'Content-Type':
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          'Content-Disposition':
-            'attachment; filename="Eden_Hadad_Master_CV.docx"',
-          'Cache-Control': 'private, no-store',
+          'Content-Disposition': `attachment; filename="Eden_Hadad_Master_CV_${langTag}.docx"`,
+          'Cache-Control': 'private, no-store, max-age=0',
         },
       });
     }
 
     const pdfBuffer = await convertDocxToPdf(
       docxBuffer,
-      profile.filename || 'Eden_Hadad_Master_CV.docx',
+      profile.filename || `Eden_Hadad_Master_CV_${langTag}.docx`,
     );
     const pdfCheck = await validatePdfBinary(pdfBuffer);
     if (!pdfCheck.valid) {
@@ -55,14 +55,17 @@ export async function GET(request: Request) {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': 'inline; filename="Eden_Hadad_Master_CV.pdf"',
-        'Cache-Control': 'private, no-store',
+        'Content-Disposition': `inline; filename="Eden_Hadad_Master_CV_${langTag}.pdf"`,
+        'Cache-Control': 'private, no-store, max-age=0',
       },
     });
   } catch (error) {
     console.error('[api/master-cv/preview GET] Error:', error);
     if (error instanceof PdfConverterNotConfiguredError) {
       return NextResponse.json({ error: error.message }, { status: 503 });
+    }
+    if (error instanceof MissingLanguageTemplateError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
     }
     const message =
       error instanceof CvValidationError || error instanceof Error

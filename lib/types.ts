@@ -1,5 +1,9 @@
 export type JobStatus = 'pending_review' | 'applied' | 'archived' | 'failed_validation';
 
+export type CvLanguage = 'en' | 'he';
+
+export type MasterCvSourceType = 'upload' | 'google_doc';
+
 export type TailoringDiffMap = Record<string, string>;
 
 export interface TailorableBlock {
@@ -31,6 +35,7 @@ export interface CvLayoutMeta {
   hasSummaryHeading?: boolean;
   accentColor?: string;
   inlineHeaderContact?: boolean;
+  isRtl?: boolean;
 }
 
 export interface TailoredCV {
@@ -47,22 +52,44 @@ export interface TailoredCV {
 
 export interface MasterCvProfileRecord {
   id: string;
+  language: CvLanguage;
+  source_type: MasterCvSourceType;
   filename: string;
   raw_text: string;
   structured_json: TailoredCV;
   original_file_base64?: string | null;
   original_mime_type?: string | null;
+  google_doc_url?: string | null;
+  google_doc_id?: string | null;
+  last_synced_at?: string | null;
+  content_hash?: string | null;
   updated_at: string;
 }
 
 export interface MasterCvProfilePublic {
   id: string;
+  language: CvLanguage;
+  source_type: MasterCvSourceType;
   filename: string;
   raw_text: string;
   structured_json: TailoredCV;
   hasOriginalDocx: boolean;
+  google_doc_url: string | null;
+  google_doc_id: string | null;
+  last_synced_at: string | null;
   updated_at: string;
 }
+
+export interface MasterCvSlotState {
+  language: CvLanguage;
+  configured: boolean;
+  hasOriginalDocx: boolean;
+  sourceType: MasterCvSourceType | null;
+  profile: MasterCvProfilePublic | null;
+  template: TailoredCV | null;
+}
+
+export type MasterCvSlotsMap = Record<CvLanguage, MasterCvSlotState>;
 
 export interface SourceRecord {
   id: string;
@@ -84,10 +111,33 @@ export interface JobRecord {
   changes_made: string;
   tailored_cv_json: TailoredCV;
   tailoring_diffs_json?: TailoringDiffMap | null;
+  language?: CvLanguage;
+  archive_reason?: string | null;
   status: JobStatus;
   validation_error?: string | null;
   applied_at: string | null;
+  updated_at?: string | null;
   created_at: string;
+}
+
+export interface ResetOpenJobsItemSummary {
+  id: string;
+  company: string;
+  title: string;
+  url: string;
+  language?: CvLanguage;
+  reason?: string;
+}
+
+export interface ResetOpenJobsResult {
+  totalOpen: number;
+  processed: number;
+  remainingJobIds: string[];
+  archived: ResetOpenJobsItemSummary[];
+  rebuilt: ResetOpenJobsItemSummary[];
+  skippedMissingTemplate: ResetOpenJobsItemSummary[];
+  errors: Array<ResetOpenJobsItemSummary & { error: string }>;
+  updatedJobs: JobRecord[];
 }
 
 export interface ExtractedJobCandidate {

@@ -20,6 +20,7 @@ import {
 } from './cv-schema';
 import { isKnownExternalAtsHost, resolveCandidateUrl } from './jina';
 import type {
+  CvLanguage,
   ExtractedJobCandidate,
   JobExtractionResult,
   TailorableBlock,
@@ -33,8 +34,6 @@ const EXTRACTION_MODELS = Array.from(
       process.env.GEMINI_EXTRACTION_MODEL || 'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       process.env.GEMINI_MODEL || 'gemini-3.6-flash',
-      'gemini-3.5-flash',
-      'gemini-3.8-flash',
     ].filter(Boolean),
   ),
 );
@@ -45,8 +44,6 @@ const TAILORING_MODELS = Array.from(
       process.env.GEMINI_MODEL || 'gemini-3.6-flash',
       'gemini-3.5-flash',
       'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-3.8-flash',
     ].filter(Boolean),
   ),
 );
@@ -250,6 +247,7 @@ export async function parseUploadedCvToTemplate(params: {
   filename: string;
   mimeType: string;
   buffer: Buffer;
+  language?: CvLanguage;
 }): Promise<{ rawText: string; template: TailoredCV }> {
   const ai = getGeminiClient();
   const ext = params.filename.toLowerCase().split('.').pop() || '';
@@ -262,6 +260,13 @@ export async function parseUploadedCvToTemplate(params: {
   let extractedText = '';
   let docxLayout: DocxLayoutMeta | undefined;
   const contentParts: Part[] = [];
+
+  const languageInstruction =
+    params.language === 'he'
+      ? `   - LANGUAGE PRESERVATION (CRITICAL): This is a Hebrew CV. Keep ALL Hebrew words, headings, roles, summaries, bullets, and education entries strictly in Hebrew verbatim — NEVER translate Hebrew into English. Keep standard English tech terms (SQL, Python, Power BI, BigQuery, etc.) verbatim.`
+      : params.language === 'en'
+        ? `   - LANGUAGE PRESERVATION: Keep all text verbatim in English as written.`
+        : '';
 
   const extractionInstruction = [
     `You are a strict verbatim resume parser. Extract the user's uploaded CV into structured JSON WITHOUT rewriting, summarizing, inventing, shortening, or dropping ANY words, metrics, percentages, or tools.`,
@@ -276,7 +281,10 @@ export async function parseUploadedCvToTemplate(params: {
     `   - "toolbox": ALL skills/tools grouped into their exact categories and EVERY tool listed COMPLETELY VERBATIM (do NOT truncate or drop tools, max ${CV_LIMITS.TOOLBOX_LINE_MAX} chars per row).`,
     `   - "education": ALL education/coursework/certification lines COMPLETELY VERBATIM (1–${CV_LIMITS.EDUCATION_MAX_LINES} lines).`,
     `   - "extraSections": any other sections present (e.g., "Languages", "Military Service", "Projects"), or [] if none.`,
-  ].join('\n');
+    languageInstruction,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   if (isPdf) {
     contentParts.push({ text: extractionInstruction });
@@ -414,6 +422,7 @@ export async function shortenSurgicalReplacements(params: {
   allowedBlocks: TailorableBlock[];
   targetReductionRatio?: number;
   strictMaxOverride?: Record<string, number>;
+  language?: CvLanguage;
 }): Promise<TailoringDiffMap> {
   const ai = getGeminiClient();
   const reductionRatio = params.targetReductionRatio ?? 0.82;
@@ -448,6 +457,9 @@ export async function shortenSurgicalReplacements(params: {
 
   const prompt = [
     `You are tightening CV sentences so the Word document fits strictly on 1 page.`,
+    params.language === 'he'
+      ? `LANGUAGE RULE: Keep all rewritten sentences in natural, professional Hebrew (keeping standard tech keywords like SQL, Python, Power BI, BigQuery in English). NEVER translate Hebrew to English.`
+      : `LANGUAGE RULE: Keep all rewritten sentences in crisp professional English.`,
     `For EACH item below, rewrite "current_text" to be AT OR BELOW "MAX_CHARS" (cut filler words cleanly while keeping complete sentences and ALL real metrics/technologies).`,
     `IMPORTANT: Set "original_text" to the EXACT "ORIGINAL_KEY" string verbatim, and make "tailored_text" strictly <= MAX_CHARS characters.`,
     ``,
@@ -482,7 +494,7 @@ export async function shortenSurgicalReplacements(params: {
       },
     },
     TAILORING_MODELS,
-    18000,
+    14000,
   );
 
   const parsed = shortenReplacementsResponseSchema.parse(parseJsonText(rawText));
@@ -514,12 +526,14 @@ export async function analyzeAndTailorJob(
     company?: string;
     title?: string;
     customPrompt?: string;
+    language?: CvLanguage;
     masterTemplate?: TailoredCV;
     tailorableBlocks?: TailorableBlock[];
   },
 ): Promise<TailoredJobAnalysis> {
   const ai = getGeminiClient();
   const master = hints?.masterTemplate ?? getDefaultMasterCvTemplate();
+  const targetLanguage: CvLanguage = hints?.language ?? 'en';
 
   // Preferred Surgical Diff Path when tailorableBlocks from the original .docx are provided
   if (hints?.tailorableBlocks && hints.tailorableBlocks.length > 0) {
@@ -532,6 +546,11 @@ export async function analyzeAndTailorJob(
       )
       .join('\n');
 
+    const languageRule =
+      targetLanguage === 'he'
+        ? `6. HEBREW CV TAILORING (MANDATORY): The target job & Master CV are in Hebrew. Every "tailored_text" MUST be written in natural, professional Israeli Hebrew while keeping standard technical keywords/tools in English (e.g., SQL, Python, Power BI, Tableau, BigQuery, Airflow, A/B Testing, ETL). Never translate the CV into English.`
+        : `6. ENGLISH CV TAILORING (MANDATORY): Every "tailored_text" MUST be written in crisp, professional English.`;
+
     const prompt = [
       `You are an expert Data Analyst CV Editor performing SURGICAL IN-PLACE TEXT REPLACEMENT on an immutable Word (.docx) template.`,
       ``,
@@ -542,11 +561,12 @@ export async function analyzeAndTailorJob(
       `1. MINIMAL DIFF: Only return entries in "replacements" for the few blocks (summary, 2-4 experience bullets, or toolbox keyword ordering) where job-specific wording meaningfully improves alignment. Leave unchanged blocks OUT of "replacements".`,
       `2. EXACT ORIGINAL KEY: Each "original_text" in "replacements" MUST be copied character-for-character verbatim from the block text after MAX_CHARS=... above.`,
       `3. STRICT LENGTH CONSTRAINT (MANDATORY): Every "tailored_text" MUST have character length <= MAX_CHARS (ideally 90%–100% of MAX_CHARS, NEVER 1 character longer!). Longer strings wrap onto new lines and break the 1-page Word layout.`,
-      `4. TOOLBOX PREFIXES: For toolbox blocks starting with "Category:", preserve the exact "Category:" prefix verbatim and only reorder/emphasize authentic tools from that row.`,
+      `4. TOOLBOX PREFIXES: For toolbox blocks starting with "Category:" (or Hebrew "קטגוריה:"), preserve the exact prefix before ":" verbatim and only reorder/emphasize authentic tools from that row.`,
       `5. IMMUTABLE ELEMENTS & ZERO FABRICATION: Headers, contact info, company names, roles, dates, and education are LOCKED outside these blocks. Never invent fake tools, companies, metrics, or placeholders.`,
-      `6. "match_score": integer 1-10 reflecting realistic fit.`,
-      `7. "summary_hebrew": Concise Hebrew summary (3-5 lines in natural Hebrew) explaining the role, team/domain, key technical requirements, and location/hybrid setup.`,
-      `8. "changes_made": Concise English bulleted list (using "- " prefix, 2-4 bullets) summarizing ONLY the exact surgical wording refinements made.`,
+      languageRule,
+      `7. "match_score": integer 1-10 reflecting realistic fit.`,
+      `8. "summary_hebrew": Concise Hebrew summary (3-5 lines in natural Hebrew) explaining the role, team/domain, key technical requirements, and location/hybrid setup.`,
+      `9. "changes_made": Concise English bulleted list (using "- " prefix, 2-4 bullets) summarizing ONLY the exact surgical wording refinements made.`,
       ``,
       hints?.company ? `Hinted Company: ${hints.company}` : '',
       hints?.title ? `Hinted Title: ${hints.title}` : '',
@@ -598,7 +618,7 @@ export async function analyzeAndTailorJob(
         },
       },
       TAILORING_MODELS,
-      22000,
+      16000,
     );
 
     const validated = surgicalJobAnalysisResponseSchema.parse(
@@ -623,6 +643,7 @@ export async function analyzeAndTailorJob(
         allowedBlocks: blocks,
         targetReductionRatio: 0.85,
         strictMaxOverride: maxMap,
+        language: targetLanguage,
       }).catch(() => ({}) as TailoringDiffMap);
 
       for (const [k, v] of Object.entries(tightened)) {

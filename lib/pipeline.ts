@@ -7,9 +7,14 @@ import {
   scrapePageWithJina,
   scrapeUrlWithJina,
 } from './jina';
-import { getActiveMasterCv } from './master-cv-store';
+import { detectJobLanguage } from './language';
+import {
+  getMasterCvForLanguage,
+  getMasterCvSlots,
+} from './master-cv-store';
 import { getSupabaseAdmin, JOB_PUBLIC_COLUMNS } from './supabase';
 import type {
+  CvLanguage,
   ExtractedJobCandidate,
   JobRecord,
   ScannedSourceReport,
@@ -114,6 +119,11 @@ export function prioritizeSourcesByPrompt(
   return [...sources].sort((a, b) => scoreSource(b) - scoreSource(a));
 }
 
+export interface BilingualTemplateContext {
+  template: TailoredCV;
+  docxBuffer: Buffer;
+}
+
 export async function analyzeSingleJobUrl(
   rawUrl: string,
   options?: {
@@ -123,6 +133,7 @@ export async function analyzeSingleJobUrl(
     customPrompt?: string;
     masterTemplate?: TailoredCV;
     originalDocxBuffer?: Buffer;
+    templatesByLanguage?: Partial<Record<CvLanguage, BilingualTemplateContext>>;
   },
 ): Promise<{ job: JobRecord; alreadyExisted: boolean }> {
   const url = normalizeAndValidateUrl(rawUrl);
@@ -142,21 +153,24 @@ export async function analyzeSingleJobUrl(
     return { job: existing as JobRecord, alreadyExisted: true };
   }
 
+  const markdown = await scrapeUrlWithJina(url);
+  const language = detectJobLanguage(markdown, options?.titleHint);
+
   let masterTemplate = options?.masterTemplate;
   let originalDocxBuffer = options?.originalDocxBuffer;
 
-  if (!masterTemplate || !originalDocxBuffer) {
-    const active = await getActiveMasterCv();
-    masterTemplate = masterTemplate ?? active.template;
-    if (!originalDocxBuffer && active.profile?.original_file_base64) {
-      originalDocxBuffer = Buffer.from(active.profile.original_file_base64, 'base64');
-    }
+  const preloaded = options?.templatesByLanguage?.[language];
+  if (preloaded) {
+    masterTemplate = masterTemplate ?? preloaded.template;
+    originalDocxBuffer = originalDocxBuffer ?? preloaded.docxBuffer;
   }
 
-  if (!originalDocxBuffer) {
-    throw new Error(
-      'Upload your .docx Master CV template in the Add & Sources tab first so the bot can edit your exact CV in-place.',
-    );
+  if (!masterTemplate || !originalDocxBuffer) {
+    const active = await getMasterCvForLanguage(language, {
+      forceLiveSync: true,
+    });
+    masterTemplate = masterTemplate ?? active.template;
+    originalDocxBuffer = originalDocxBuffer ?? active.docxBuffer;
   }
 
   const allowedBlocks = await extractTailorableBlocksFromDocx(
@@ -165,15 +179,15 @@ export async function analyzeSingleJobUrl(
   );
   if (allowedBlocks.length === 0) {
     throw new Error(
-      'Could not match tailorable sections inside the uploaded .docx XML. Re-upload your .docx CV in Add & Sources.',
+      `Could not match tailorable sections inside the ${language.toUpperCase()} .docx XML. Re-upload or re-sync your ${language.toUpperCase()} CV in Add & Sources.`,
     );
   }
 
-  const markdown = await scrapeUrlWithJina(url);
   const analysis = await analyzeAndTailorJob(url, markdown, {
     company: options?.companyHint,
     title: options?.titleHint,
     customPrompt: options?.customPrompt,
+    language,
     masterTemplate,
     tailorableBlocks: allowedBlocks,
   });
@@ -183,6 +197,7 @@ export async function analyzeSingleJobUrl(
     masterTemplate,
     allowedBlocks,
     replacements: analysis.replacements,
+    language,
     meta: {
       match_score: analysis.match_score,
       summary_hebrew: analysis.summary_hebrew,
@@ -190,6 +205,7 @@ export async function analyzeSingleJobUrl(
     },
   });
 
+  const nowIso = new Date().toISOString();
   const insertPayload: {
     source_id: string | null;
     company: string;
@@ -202,8 +218,11 @@ export async function analyzeSingleJobUrl(
     tailoring_diffs_json: Record<string, string>;
     tailored_docx_base64: string | null;
     tailored_pdf_base64: string | null;
+    language: CvLanguage;
+    job_description: string;
     status: 'pending_review' | 'failed_validation';
     validation_error: string | null;
+    updated_at: string;
   } = built.ok
     ? {
         source_id: options?.sourceId ?? null,
@@ -217,8 +236,11 @@ export async function analyzeSingleJobUrl(
         tailoring_diffs_json: built.replacements,
         tailored_docx_base64: built.docxBuffer.toString('base64'),
         tailored_pdf_base64: built.pdfBuffer.toString('base64'),
+        language,
+        job_description: markdown.slice(0, 15000),
         status: 'pending_review',
         validation_error: null,
+        updated_at: nowIso,
       }
     : {
         source_id: options?.sourceId ?? null,
@@ -232,8 +254,11 @@ export async function analyzeSingleJobUrl(
         tailoring_diffs_json: built.replacements,
         tailored_docx_base64: null,
         tailored_pdf_base64: null,
+        language,
+        job_description: markdown.slice(0, 15000),
         status: 'failed_validation',
         validation_error: built.validationError,
+        updated_at: nowIso,
       };
 
   const { data: inserted, error: insertError } = await supabase
@@ -530,10 +555,26 @@ export async function runDailyScan(
   summary.hasMoreSources = remainingSources > 0;
 
   if (toProcess.length > 0) {
-    const { template: activeMasterTemplate, profile } = await getActiveMasterCv();
-    const originalDocxBuffer = profile?.original_file_base64
-      ? Buffer.from(profile.original_file_base64, 'base64')
-      : undefined;
+    const slots = await getMasterCvSlots();
+    const templatesByLanguage: Partial<Record<CvLanguage, BilingualTemplateContext>> = {};
+
+    for (const lang of ['en', 'he'] as const) {
+      if (slots[lang].configured) {
+        try {
+          const loaded = await getMasterCvForLanguage(lang, {
+            forceLiveSync: true,
+          });
+          templatesByLanguage[lang] = {
+            template: loaded.template,
+            docxBuffer: loaded.docxBuffer,
+          };
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : `Failed to load ${lang.toUpperCase()} template`;
+          summary.errors.push(`${lang.toUpperCase()} template sync: ${msg}`);
+        }
+      }
+    }
 
     const settled = await Promise.allSettled(
       toProcess.map((candidate) =>
@@ -542,8 +583,7 @@ export async function runDailyScan(
           companyHint: candidate.company,
           titleHint: candidate.title,
           customPrompt,
-          masterTemplate: activeMasterTemplate,
-          originalDocxBuffer,
+          templatesByLanguage,
         }),
       ),
     );

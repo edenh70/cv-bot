@@ -18,7 +18,6 @@ import type { JobRecord, JobStatus } from '@/lib/types';
 
 interface JobCardProps {
   job: JobRecord;
-  hasOriginalDocx?: boolean;
   onStatusChange: (jobId: string, status: JobStatus) => Promise<void>;
   onJobUpdated?: (updated: JobRecord) => void;
 }
@@ -53,11 +52,14 @@ export function JobCard({
   const [busyStatus, setBusyStatus] = useState<JobStatus | null>(null);
   const [retailoring, setRetailoring] = useState(false);
   const [retailorError, setRetailorError] = useState<string | null>(null);
+  const [retailorSuccess, setRetailorSuccess] = useState<string | null>(null);
 
   const isFailedValidation = job.status === 'failed_validation';
+  const lang = job.language === 'he' ? 'he' : 'en';
+  const cacheBust = encodeURIComponent(job.updated_at || job.created_at);
 
   async function triggerStatus(status: JobStatus) {
-    if (busyStatus) return;
+    if (busyStatus || retailoring) return;
     setBusyStatus(status);
     try {
       await onStatusChange(job.id, status);
@@ -67,20 +69,40 @@ export function JobCard({
   }
 
   async function handleRetailor() {
-    if (retailoring) return;
+    if (retailoring || busyStatus) return;
     setRetailoring(true);
     setRetailorError(null);
+    setRetailorSuccess(null);
+
     try {
       const res = await fetch(`/api/jobs/${job.id}/retailor`, {
         method: 'POST',
       });
-      const data = await res.json().catch(() => ({}));
+      const text = await res.text();
+      let data: { error?: string; job?: JobRecord } = {};
+      try {
+        data = text ? (JSON.parse(text) as { error?: string; job?: JobRecord }) : {};
+      } catch {
+        data = {};
+      }
+
       if (!res.ok) {
-        setRetailorError(data.error || 'Failed to re-tailor CV.');
+        setRetailorError(
+          data.error ||
+            (res.status === 504
+              ? 'Re-tailor timed out on server. Please retry.'
+              : `Re-tailor failed (${res.status}).`),
+        );
         return;
       }
-      if (data.job && onJobUpdated) {
-        onJobUpdated(data.job as JobRecord);
+
+      if (data.job) {
+        onJobUpdated?.(data.job);
+        const updatedLang = data.job.language === 'he' ? 'HE' : 'EN';
+        setRetailorSuccess(
+          `Re-tailored using latest ${updatedLang} template & verified 1-page PDF.`,
+        );
+        setTimeout(() => setRetailorSuccess(null), 5000);
       }
     } catch {
       setRetailorError('Network error while re-tailoring CV.');
@@ -102,15 +124,25 @@ export function JobCard({
           : 'border-slate-200 dark:border-slate-800'
       }`}
     >
-      {/* Header: Company, Title & Match Score */}
+      {/* Header: Company, Language Badge, Title & Match Score */}
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
             <span className="truncate font-semibold text-[#003366] dark:text-sky-400">
               {job.company}
             </span>
             <span>&middot;</span>
             <span>{formatShortDate(job.created_at)}</span>
+            <span
+              title={lang === 'he' ? 'Hebrew CV Template' : 'English CV Template'}
+              className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                lang === 'he'
+                  ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/70 dark:text-teal-300'
+                  : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300'
+              }`}
+            >
+              {lang.toUpperCase()}
+            </span>
             {isFailedValidation && (
               <span className="inline-flex items-center gap-1 rounded-md bg-rose-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-800 dark:bg-rose-950/70 dark:text-rose-300">
                 <AlertTriangle className="h-3 w-3" />
@@ -187,41 +219,89 @@ export function JobCard({
         )}
       </div>
 
-      {/* Dual Format Export Row (blocked cleanly when failed_validation) */}
-      {!isFailedValidation && (
-        <div className="mt-4 grid grid-cols-[1fr_1fr_auto] gap-2">
-          <a
-            href={`/api/cv/${job.id}?format=pdf`}
-            className="flex h-11 items-center justify-center gap-1.5 rounded-xl bg-[#003366] px-3 text-xs font-semibold text-white transition hover:bg-[#004080] active:scale-[0.98] dark:bg-sky-600 dark:hover:bg-sky-500"
-          >
-            <Download className="h-4 w-4 shrink-0" />
-            <span>Download PDF</span>
-          </a>
-
-          <a
-            href={`/api/cv/${job.id}?format=docx`}
-            className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-[#003366]/25 bg-sky-50 px-3 text-xs font-semibold text-[#003366] transition hover:bg-sky-100 active:scale-[0.98] dark:border-sky-700/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950"
-          >
-            <Download className="h-4 w-4 shrink-0" />
-            <span>Download Word (.docx)</span>
-          </a>
-
-          <a
-            href={`/api/cv/${job.id}?format=pdf&inline=1`}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label="Preview PDF"
-            title="Preview PDF"
-            className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            <FileText className="h-4 w-4 shrink-0" />
-            <span className="hidden sm:inline">Preview PDF</span>
-          </a>
+      {/* Redesigned Tailored CV Actions Area */}
+      <div className="mt-3.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/50">
+        <div className="mb-2 flex items-center justify-between px-0.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+          <span>Tailored CV</span>
+          <span>
+            {lang === 'he' ? 'Hebrew Template (HE)' : 'English Template (EN)'}
+          </span>
         </div>
-      )}
+
+        {!isFailedValidation && (
+          <div className="grid grid-cols-2 gap-2">
+            <a
+              href={`/api/cv/${job.id}?format=pdf&inline=1&v=${cacheBust}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 ${
+                retailoring ? 'pointer-events-none opacity-50' : ''
+              }`}
+            >
+              <FileText className="h-4 w-4 shrink-0" />
+              <span>Preview PDF</span>
+            </a>
+
+            <a
+              href={`/api/cv/${job.id}?format=pdf&download=1&v=${cacheBust}`}
+              className={`flex h-11 items-center justify-center gap-1.5 rounded-xl bg-[#003366] px-3 text-xs font-semibold text-white transition hover:bg-[#004080] active:scale-[0.98] dark:bg-sky-600 dark:hover:bg-sky-500 ${
+                retailoring ? 'pointer-events-none opacity-50' : ''
+              }`}
+            >
+              <Download className="h-4 w-4 shrink-0" />
+              <span>Download PDF</span>
+            </a>
+          </div>
+        )}
+
+        <div className={`${isFailedValidation ? '' : 'mt-2'} grid grid-cols-2 gap-2`}>
+          {!isFailedValidation && (
+            <a
+              href={`/api/cv/${job.id}?format=docx&v=${cacheBust}`}
+              className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[#003366]/20 bg-white px-3 text-xs font-semibold text-[#003366] transition hover:bg-sky-50 active:scale-[0.98] dark:border-sky-800/60 dark:bg-slate-900 dark:text-sky-300 dark:hover:bg-sky-950/50 ${
+                retailoring ? 'pointer-events-none opacity-50' : ''
+              }`}
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              <span>Download Word (.docx)</span>
+            </a>
+          )}
+
+          <button
+            type="button"
+            disabled={retailoring || busyStatus !== null}
+            onClick={handleRetailor}
+            title="Re-tailor CV using the latest Master CV template"
+            className={`flex h-10 items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3 text-xs font-semibold text-[#003366] transition hover:bg-sky-100 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950 ${
+              isFailedValidation ? 'col-span-2 h-11' : ''
+            }`}
+          >
+            {retailoring ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>{retailoring ? 'Re-tailoring...' : 'Re-tailor'}</span>
+          </button>
+        </div>
+
+        {retailorSuccess && (
+          <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>{retailorSuccess}</span>
+          </div>
+        )}
+
+        {retailorError && (
+          <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{retailorError}</span>
+          </div>
+        )}
+      </div>
 
       {/* Job Workflow Actions */}
-      <div className={`${isFailedValidation ? 'mt-4' : 'mt-2'} grid grid-cols-2 gap-2`}>
+      <div className="mt-2.5 grid grid-cols-2 gap-2">
         <a
           href={job.url}
           target="_blank"
@@ -236,7 +316,7 @@ export function JobCard({
           {!isFailedValidation && (
             <button
               type="button"
-              disabled={busyStatus !== null}
+              disabled={busyStatus !== null || retailoring}
               onClick={() => triggerStatus('applied')}
               className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100 active:scale-[0.98] disabled:opacity-60 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-950"
             >
@@ -251,39 +331,23 @@ export function JobCard({
 
           <button
             type="button"
-            disabled={retailoring || busyStatus !== null}
-            onClick={handleRetailor}
-            title="Re-tailor CV using current Master CV template"
-            className={`flex h-11 items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-2.5 text-xs font-semibold text-[#003366] transition hover:bg-sky-100 active:scale-[0.98] disabled:opacity-60 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950 ${
-              isFailedValidation ? 'flex-1' : ''
-            }`}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${retailoring ? 'animate-spin' : ''}`} />
-            <span>{retailoring ? 'Updating...' : 'Re-tailor'}</span>
-          </button>
-
-          <button
-            type="button"
             disabled={busyStatus !== null || retailoring}
             onClick={() => triggerStatus('archived')}
             title="Archive"
             aria-label="Archive"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 active:scale-[0.98] disabled:opacity-60 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-400 dark:hover:bg-slate-800"
+            className={`flex h-11 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 active:scale-[0.98] disabled:opacity-60 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-400 dark:hover:bg-slate-800 ${
+              isFailedValidation ? 'flex-1 gap-1.5 px-3 text-xs font-semibold' : 'w-11 shrink-0'
+            }`}
           >
             {busyStatus === 'archived' ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : (
               <Archive className="h-4 w-4 shrink-0" />
             )}
+            {isFailedValidation && <span>Archive</span>}
           </button>
         </div>
       </div>
-
-      {retailorError && (
-        <p className="mt-2 text-xs font-medium text-rose-600 dark:text-rose-400">
-          {retailorError}
-        </p>
-      )}
     </article>
   );
 }

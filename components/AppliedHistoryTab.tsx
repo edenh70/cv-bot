@@ -14,7 +14,6 @@ import type { JobRecord, JobStatus } from '@/lib/types';
 
 interface AppliedHistoryTabProps {
   jobs: JobRecord[];
-  hasOriginalDocx?: boolean;
   onStatusChange: (jobId: string, status: JobStatus) => Promise<void>;
 }
 
@@ -63,14 +62,17 @@ export function AppliedHistoryTab({
 
   return (
     <div className="space-y-3">
-      {jobs.map((job) => (
+      {jobs.map((job) => {
+        const lang = job.language === 'he' ? 'he' : 'en';
+        const cacheBust = encodeURIComponent(job.updated_at || job.created_at);
+        return (
         <article
           key={job.id}
           className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/90"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
                 <span className="truncate font-semibold text-[#003366] dark:text-sky-400">
                   {job.company}
                 </span>
@@ -78,6 +80,15 @@ export function AppliedHistoryTab({
                 <span className="inline-flex items-center gap-1">
                   <Calendar className="h-3 w-3" />
                   {formatAppliedDate(job.applied_at, job.created_at)}
+                </span>
+                <span
+                  className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                    lang === 'he'
+                      ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/70 dark:text-teal-300'
+                      : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300'
+                  }`}
+                >
+                  {lang.toUpperCase()}
                 </span>
               </div>
               <h3 className="mt-1 text-sm font-bold text-slate-900 dark:text-white">
@@ -92,7 +103,7 @@ export function AppliedHistoryTab({
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <a
-              href={`/api/cv/${job.id}?format=pdf`}
+              href={`/api/cv/${job.id}?format=pdf&download=1&v=${cacheBust}`}
               className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#003366] px-3 text-xs font-semibold text-white transition hover:bg-[#004080] dark:bg-sky-600 dark:hover:bg-sky-500"
             >
               <Download className="h-3.5 w-3.5" />
@@ -100,7 +111,7 @@ export function AppliedHistoryTab({
             </a>
 
             <a
-              href={`/api/cv/${job.id}?format=docx`}
+              href={`/api/cv/${job.id}?format=docx&v=${cacheBust}`}
               className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             >
               <Download className="h-3.5 w-3.5" />
@@ -108,7 +119,7 @@ export function AppliedHistoryTab({
             </a>
 
             <a
-              href={`/api/cv/${job.id}?format=pdf&inline=1`}
+              href={`/api/cv/${job.id}?format=pdf&inline=1&v=${cacheBust}`}
               target="_blank"
               rel="noopener noreferrer"
               title="Preview PDF"
@@ -145,7 +156,8 @@ export function AppliedHistoryTab({
             </button>
           </div>
         </article>
-      ))}
+        );
+      })}
     </div>
   );
 }

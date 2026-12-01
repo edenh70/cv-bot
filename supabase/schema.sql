@@ -25,9 +25,13 @@ create table if not exists public.jobs (
   tailoring_diffs_json jsonb,
   tailored_docx_base64 text,
   tailored_pdf_base64 text,
+  language text not null default 'en' check (language in ('en', 'he')),
+  job_description text,
+  archive_reason text,
   status text not null default 'pending_review' check (status in ('pending_review', 'applied', 'archived', 'failed_validation')),
   validation_error text,
   applied_at timestamptz,
+  updated_at timestamptz not null default now(),
   created_at timestamptz not null default now()
 );
 
@@ -47,12 +51,18 @@ alter table public.sources enable row level security;
 alter table public.jobs enable row level security;
 
 create table if not exists public.master_cv_profile (
-  id text primary key default 'default',
+  id text primary key default 'en',
+  language text not null default 'en' check (language in ('en', 'he')),
+  source_type text not null default 'upload' check (source_type in ('upload', 'google_doc')),
   filename text not null,
   raw_text text not null,
   structured_json jsonb not null,
   original_file_base64 text,
   original_mime_type text,
+  google_doc_url text,
+  google_doc_id text,
+  last_synced_at timestamptz,
+  content_hash text,
   updated_at timestamptz not null default now()
 );
 

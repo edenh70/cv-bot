@@ -32,7 +32,15 @@ import {
 } from '../lib/jina';
 import { prioritizeSourcesByPrompt } from '../lib/pipeline';
 import { getDefaultMasterCvTemplate, MASTER_CV } from '../lib/master-cv';
-import type { SourceRecord, TailoredCV, TailoringDiffMap } from '../lib/types';
+import { detectJobLanguage } from '../lib/language';
+import { fetchGoogleDocAsDocx, parseGoogleDocId } from '../lib/google-docs';
+import {
+  checkJobLiveness,
+  detectClosedJobReason,
+  isGenericCareersRedirect,
+} from '../lib/job-liveness';
+import { resetOpenJobsBatch, retailorJobRow } from '../lib/job-reset';
+import type { JobRecord, SourceRecord, TailoredCV, TailoringDiffMap } from '../lib/types';
 
 function makeValidMasterTailoredCv(): TailoredCV {
   return {
@@ -480,7 +488,7 @@ test('prioritizeSourcesByPrompt boosts traditional sector sources for "low tech"
   const ordered = prioritizeSourcesByPrompt(input, 'low tech');
   assert.ok(
     ['הפניקס', 'בנק לאומי'].includes(ordered[0].name) &&
-      ['הפניקס', 'בנק לאומי'].includes(ordered[1].name),
+    ['הפניקס', 'בנק לאומי'].includes(ordered[1].name),
   );
 });
 
@@ -495,4 +503,426 @@ test('htmlToMarkdown converts anchors cleanly, strips scripts, and preserves Nex
   assert.ok(md.includes('הראל ביטוח & פיננסים'));
   assert.ok(md.includes('[Senior Data Analyst](https://tech.harel-group.co.il/jobs/data-analyst-101)'));
   assert.ok(md.includes('[הבא](https://tech.harel-group.co.il/?page=2)'));
+});
+
+async function makeHebrewRtlDocxFixture(): Promise<{
+  buffer: Buffer;
+  master: TailoredCV;
+  summary: string;
+  bullet: string;
+  toolboxItems: string;
+}> {
+  const summary =
+    'אנליסטית נתונים עם ניסיון של 5 שנים בניתוח נתוני מוצר, בניית דשבורדים ב-Power BI וכתיבת שאילתות SQL מתקדמות.';
+  const bullet =
+    'בניית מודלים לחיזוי נטישה ב-Python ו-XGBoost ודשבורדים ניהוליים ב-Power BI ו-Tableau שהגדילו המרות ב-18%.';
+  const toolboxItems = 'SQL (BigQuery, PostgreSQL), Python (Pandas), Power BI, Tableau, A/B Testing.';
+
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:pPr><w:bidi/><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:b/><w:rtl/></w:rPr><w:t>עדן חדד</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:rtl/></w:rPr><w:t>גבעתיים | edenhadad70@gmail.com | </w:t></w:r><w:hyperlink r:id="rId1"><w:r><w:t>LinkedIn</w:t></w:r></w:hyperlink></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:rtl/></w:rPr><w:t>${summary}</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:b/><w:rtl/></w:rPr><w:t>ניסיון תעסוקתי</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:b/><w:rtl/></w:rPr><w:t>אנליסטית נתונים | יועצת עצמאית | 2023 – היום</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:rPr><w:sz w:val="20"/><w:rtl/></w:rPr><w:t>${bullet}</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:b/><w:rtl/></w:rPr><w:t>השכלה</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:rtl/></w:rPr><w:t>תואר ראשון בהנדסת תעשייה וניהול | אוניברסיטת בן גוריון</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:b/><w:rtl/></w:rPr><w:t>כלים טכנולוגיים</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:b/><w:rtl/></w:rPr><w:t>אנליטיקה ו-BI:</w:t></w:r><w:r><w:rPr><w:sz w:val="19"/></w:rPr><w:t> ${toolboxItems}</w:t></w:r></w:p>
+  </w:body>
+</w:document>`;
+
+  const zip = new JSZip();
+  zip.file('word/document.xml', docXml);
+  const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const info = await extractDocxInfo(buffer);
+  const master: TailoredCV = {
+    name: 'עדן חדד',
+    title: 'אנליסטית נתונים',
+    contactLine: 'גבעתיים | edenhadad70@gmail.com | LinkedIn',
+    summary,
+    experience: [
+      {
+        role: 'אנליסטית נתונים',
+        company: 'יועצת עצמאית',
+        period: '2023 – היום',
+        bullets: [bullet],
+      },
+    ],
+    education: ['תואר ראשון בהנדסת תעשייה וניהול | אוניברסיטת בן גוריון'],
+    toolbox: [{ category: 'אנליטיקה ו-BI', items: toolboxItems }],
+    layout: info.layout,
+  };
+
+  return { buffer, master, summary, bullet, toolboxItems };
+}
+
+test('detectJobLanguage classifies Hebrew tech JDs (with SQL/Python/Power BI) as he and English JDs as en', () => {
+  const hebrewTechJd = `
+    תיאור התפקיד:
+    אנו מחפשים Data Analyst מנוסה להצטרף לצוות ה-BI והאנליטיקה של הארגון בתל אביב.
+    במסגרת התפקיד תעבדו מול מנהלי מוצר ושיווק, תבנו דשבורדים מתקדמים ב-Power BI וב-Tableau,
+    ותכתבו שאילתות SQL מורכבות מעל BigQuery ו-PostgreSQL.
+    דרישות התפקיד:
+    - ניסיון של שנתיים ומעלה בעבודה עם SQL ו-Python (Pandas, NumPy)
+    - היכרות עם A/B Testing, Funnel Analysis ומודלים סטטיסטיים
+    - תואר ראשון בהנדסת תעשייה וניהול או תחום רלוונטי
+  `;
+  assert.equal(
+    detectJobLanguage(hebrewTechJd, 'Data Analyst עבור ארגון בריאות במרכז הארץ'),
+    'he',
+  );
+
+  const englishJdOnIsraeliSite = `
+    [דלג לתוכן](https://example.co.il/he)
+    We are looking for a Senior Product Data Analyst to join our Tel Aviv analytics group.
+    Responsibilities include owning KPI dashboards in Looker and Tableau, writing complex SQL queries on Snowflake,
+    designing A/B tests with product managers, and partnering with engineering teams to improve retention and funnel conversion.
+    Requirements: 3+ years of experience as a Data Analyst, strong SQL and Python skills, and excellent communication skills.
+  `;
+  assert.equal(detectJobLanguage(englishJdOnIsraeliSite, 'Senior Product Data Analyst'), 'en');
+});
+
+test('parseGoogleDocId and fetchGoogleDocAsDocx handle valid .docx export, private docs, and invalid archives', async () => {
+  const parsed = parseGoogleDocId(
+    'https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/edit?usp=sharing',
+  );
+  assert.equal(parsed.docId, '1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789');
+  assert.equal(
+    parsed.exportDocxUrl,
+    'https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789/export?format=docx',
+  );
+
+  const bare = parseGoogleDocId('1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789');
+  assert.equal(bare.docId, '1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789');
+
+  const { buffer: sampleDocx } = await makeSampleDocxFixture();
+  const fetched = await fetchGoogleDocAsDocx(parsed.canonicalUrl, {
+    language: 'he',
+    fetchFn: async () =>
+      new Response(new Uint8Array(sampleDocx), {
+        status: 200,
+        headers: {
+          'content-type':
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'content-disposition': "attachment; filename*=UTF-8''%D7%A7%D7%95%D7%A8%D7%95%D7%AA_%D7%97%D7%99%D7%99%D7%9D.docx",
+        },
+      }),
+  });
+  assert.equal(fetched.buffer[0], 0x50);
+  assert.equal(fetched.buffer[1], 0x4b);
+  assert.equal(fetched.filename, 'קורות_חיים.docx');
+  assert.ok(fetched.contentHash.length === 64);
+
+  await assert.rejects(
+    () =>
+      fetchGoogleDocAsDocx(parsed.canonicalUrl, {
+        fetchFn: async () =>
+          new Response('<html>Sign in to Google</html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      }),
+    /Anyone with the link/i,
+  );
+});
+
+test('Hebrew RTL .docx patching preserves <w:bidi/>, <w:rtl/>, Hebrew text, English tech runs, and 1-page PDF validation', async () => {
+  const { buffer, master, summary, toolboxItems } = await makeHebrewRtlDocxFixture();
+  assert.equal(master.layout?.isRtl, true);
+
+  const blocks = await extractTailorableBlocksFromDocx(buffer, master);
+  assert.equal(blocks.length, 3);
+
+  const fullToolbox = `אנליטיקה ו-BI: ${toolboxItems}`;
+  const { replacements } = sanitizeSurgicalReplacements(
+    [
+      {
+        original_text: summary,
+        tailored_text:
+          'אנליסטית נתונים עם 5 שנות ניסיון בדשבורדים ב-Power BI, שאילתות SQL וניתוח מוצר.',
+      },
+      {
+        original_text: fullToolbox,
+        tailored_text: 'Power BI, SQL (BigQuery, PostgreSQL), Tableau, Python (Pandas).',
+      },
+    ],
+    blocks,
+  );
+
+  assert.ok(replacements[fullToolbox].startsWith('אנליטיקה ו-BI:'));
+
+  const onePagePdf = await makeTestPdfBuffer(1);
+  const built = await buildAndValidateTemplateCv({
+    originalDocxBuffer: buffer,
+    masterTemplate: master,
+    allowedBlocks: blocks,
+    replacements,
+    language: 'he',
+    convertDocxToPdfFn: async () => onePagePdf,
+  });
+
+  assert.equal(built.ok, true);
+  if (built.ok) {
+    assert.equal(built.pageCount, 1);
+    assert.equal(built.docxBuffer[0], 0x50);
+    assert.equal(built.docxBuffer[1], 0x4b);
+    assert.ok(built.pdfBuffer.subarray(0, 5).toString('latin1').startsWith('%PDF-'));
+
+    const zip = await JSZip.loadAsync(built.docxBuffer);
+    const patchedXml = await zip.file('word/document.xml')!.async('string');
+    assert.ok(patchedXml.includes('<w:bidi/>'));
+    assert.ok(patchedXml.includes('<w:rtl/>'));
+    assert.ok(patchedXml.includes('<w:hyperlink r:id="rId1">'));
+
+    const text = (await mammoth.extractRawText({ buffer: built.docxBuffer })).value;
+    assert.ok(text.includes('אנליסטית נתונים עם 5 שנות ניסיון'));
+    assert.ok(text.includes('Power BI'));
+  }
+
+  // Rejects Hebrew validation if tailored body was accidentally translated to English-only
+  await assert.rejects(
+    () =>
+      buildAndValidateTemplateCv({
+        originalDocxBuffer: buffer,
+        masterTemplate: master,
+        allowedBlocks: blocks,
+        replacements: {
+          [summary]: 'English only summary without Hebrew',
+          [master.experience[0].bullets[0]]: 'English only bullet without Hebrew',
+        },
+        language: 'he',
+        convertDocxToPdfFn: async () => onePagePdf,
+      }),
+    (err: unknown) => err instanceof CvValidationError,
+  );
+});
+
+test('checkJobLiveness detects 404/410, generic careers redirects, Hebrew/English closed text, and falls back to Jina on 403', async () => {
+  assert.ok(detectClosedJobReason('Sorry, this position is no longer accepting applications.'));
+  assert.ok(detectClosedJobReason('המשרה אינה פעילה יותר באתר'));
+  assert.equal(
+    isGenericCareersRedirect(
+      'https://example.com/careers/jobs/123456',
+      'https://example.com/careers',
+    ),
+    true,
+  );
+  assert.equal(
+    isGenericCareersRedirect(
+      'https://www.sqlink.com/career/data-big-data-bi/data-analyst/data-analyst-1/',
+      'https://www.sqlink.com/career/data-big-data-bi/data-analyst/data-analyst-1/',
+    ),
+    false,
+  );
+
+  const dead404 = await checkJobLiveness('https://example.com/jobs/999', {
+    fetchFn: async () => new Response('Not Found', { status: 404 }),
+  });
+  assert.equal(dead404.alive, false);
+
+  const cloudflareThenJina = await checkJobLiveness(
+    'https://www.sqlink.com/career/data-big-data-bi/data-analyst/data-analyst-1/',
+    {
+      fetchFn: async (input) => {
+        const u = String(input);
+        if (u.startsWith('https://r.jina.ai/')) {
+          return new Response(
+            'Title: Data Analyst\nURL Source: https://www.sqlink.com/career/data-big-data-bi/data-analyst/data-analyst-1/\n\nדרוש/ה Data Analyst עם ניסיון ב-SQL, Power BI ו-Python לצוות אנליטיקה במרכז.',
+            { status: 200 },
+          );
+        }
+        return new Response('Just a moment...', { status: 403 });
+      },
+    },
+  );
+  assert.equal(cloudflareThenJina.alive, true);
+});
+
+test('retailorJobRow and resetOpenJobsBatch update live jobs with latest template and archive closed jobs', async () => {
+  const { buffer: heBuffer, master: heMaster, summary: heSummary } =
+    await makeHebrewRtlDocxFixture();
+  const onePagePdf = await makeTestPdfBuffer(1);
+
+  const storedRows: Array<Record<string, unknown>> = [
+    {
+      id: '11111111-1111-4111-8111-111111111111',
+      source_id: null,
+      company: 'SQLink',
+      title: 'דאטה אנליסט במרכז',
+      url: 'https://www.sqlink.com/career/data/1',
+      match_score: 8,
+      summary_hebrew: 'תקציר ישן למשרה במרכז הארץ עם דרישות אנליטיקה.',
+      changes_made: '- Initial version',
+      tailored_cv_json: heMaster,
+      tailoring_diffs_json: {},
+      language: 'en',
+      archive_reason: null,
+      status: 'pending_review',
+      validation_error: null,
+      applied_at: null,
+      updated_at: '2026-11-29T00:00:00.000Z',
+      created_at: '2026-11-29T00:00:00.000Z',
+      job_description: 'תיאור המשרה: דרוש/ה אנליסט נתונים עם SQL ו-Power BI.',
+    },
+    {
+      id: '22222222-2222-4222-8222-222222222222',
+      source_id: null,
+      company: 'OldCo',
+      title: 'Expired Analyst',
+      url: 'https://example.com/jobs/expired-404',
+      match_score: 7,
+      summary_hebrew: 'תקציר למשרה שנסגרה כבר באתר החברה.',
+      changes_made: '- Initial version',
+      tailored_cv_json: heMaster,
+      tailoring_diffs_json: {},
+      language: 'en',
+      archive_reason: null,
+      status: 'pending_review',
+      validation_error: null,
+      applied_at: null,
+      updated_at: '2026-11-28T00:00:00.000Z',
+      created_at: '2026-11-28T00:00:00.000Z',
+      job_description: 'Looking for Data Analyst',
+    },
+  ];
+
+  // Minimal in-memory Supabase query builder mock for `jobs`
+  const mockSupabase = {
+    from: () => {
+      let filterIds: string[] | null = null;
+      let filterEqId: string | null = null;
+      let pendingUpdate: Record<string, unknown> | null = null;
+
+      const chain = {
+        select: () => chain,
+        in: (col: string, vals: string[]) => {
+          if (col === 'id') filterIds = vals;
+          if (col === 'status') {
+            filterIds = storedRows
+              .filter((r) => vals.includes(String(r.status)))
+              .map((r) => String(r.id));
+          }
+          return chain;
+        },
+        order: () => chain,
+        eq: (col: string, val: string) => {
+          if (col === 'id') {
+            filterEqId = val;
+            if (pendingUpdate) {
+              const target = storedRows.find((r) => r.id === val);
+              if (target) Object.assign(target, pendingUpdate);
+            }
+          }
+          return chain;
+        },
+        update: (payload: Record<string, unknown>) => {
+          pendingUpdate = payload;
+          return chain;
+        },
+        single: async () => {
+          const row = storedRows.find((r) => r.id === filterEqId) ?? null;
+          return { data: row ? { ...row } : null, error: null };
+        },
+        then: (resolve: (v: { data: unknown; error: null }) => void) => {
+          const rows = filterIds
+            ? storedRows.filter((r) => filterIds!.includes(String(r.id)))
+            : storedRows;
+          resolve({ data: rows.map((r) => ({ ...r })), error: null });
+        },
+      };
+      return chain;
+    },
+  };
+
+  const updatedLive = await retailorJobRow(
+    storedRows[0] as unknown as JobRecord & { job_description: string },
+    {
+      supabase: mockSupabase as unknown as NonNullable<
+        Parameters<typeof retailorJobRow>[1]
+      >['supabase'],
+      deps: {
+        scrapeFn: async () =>
+          'אנו מגייסים Data Analyst לצוות הנתונים בתל אביב. נדרש ניסיון ב-SQL, Power BI, Python וניתוח נתוני מוצר.',
+        getMasterTemplateFn: async (lang) => {
+          assert.equal(lang, 'he');
+          return { language: 'he', template: heMaster, docxBuffer: heBuffer };
+        },
+        analyzeFn: async () => ({
+          company: 'SQLink',
+          title: 'דאטה אנליסט במרכז',
+          match_score: 9,
+          summary_hebrew: 'משרת דאטה אנליסט בתל אביב עם עבודה על SQL, Power BI ו-Python.',
+          changes_made: '- Tailored Hebrew summary for SQL and Power BI.',
+          replacements: {
+            [heSummary]:
+              'אנליסטית נתונים עם 5 שנות ניסיון בדשבורדים ב-Power BI, שאילתות SQL וניתוח מוצר.',
+          },
+          tailored_cv_json: heMaster,
+        }),
+        buildCvFn: async (p) =>
+          buildAndValidateTemplateCv({
+            ...p,
+            convertDocxToPdfFn: async () => onePagePdf,
+          }),
+      },
+    },
+  );
+
+  assert.equal(updatedLive.language, 'he');
+  assert.equal(updatedLive.match_score, 9);
+  assert.notEqual(updatedLive.updated_at, '2026-11-29T00:00:00.000Z');
+
+  // Now run resetOpenJobsBatch across both jobs (1 live HE, 1 closed 404)
+  const resetResult = await resetOpenJobsBatch({
+    batchSize: 5,
+    deps: {
+      supabase: mockSupabase as unknown as NonNullable<
+        Parameters<typeof retailorJobRow>[1]
+      >['supabase'],
+      checkLivenessFn: async (u) => {
+        if (u.includes('expired-404')) {
+          return { alive: false, reason: 'Job closed/expired', detail: 'HTTP 404' };
+        }
+        return {
+          alive: true,
+          finalUrl: u,
+          markdown:
+            'אנו מגייסים Data Analyst לצוות הנתונים בתל אביב. נדרש ניסיון ב-SQL, Power BI ו-Python.',
+        };
+      },
+      getMasterTemplateFn: async (lang) => ({
+        language: lang,
+        template: heMaster,
+        docxBuffer: heBuffer,
+      }),
+      analyzeFn: async () => ({
+        company: 'SQLink',
+        title: 'דאטה אנליסט במרכז',
+        match_score: 9,
+        summary_hebrew: 'משרת דאטה אנליסט מעודכנת בתל אביב עם SQL ו-Power BI.',
+        changes_made: '- Rebuilt with latest Hebrew template',
+        replacements: {
+          [heSummary]:
+            'אנליסטית נתונים עם 5 שנות ניסיון בדשבורדים ב-Power BI, שאילתות SQL וניתוח מוצר.',
+        },
+        tailored_cv_json: heMaster,
+      }),
+      buildCvFn: async (p) =>
+        buildAndValidateTemplateCv({
+          ...p,
+          convertDocxToPdfFn: async () => onePagePdf,
+        }),
+    },
+  });
+
+  assert.equal(resetResult.archived.length, 1);
+  assert.equal(resetResult.archived[0].id, '22222222-2222-4222-8222-222222222222');
+  assert.equal(storedRows[1].status, 'archived');
+  assert.equal(storedRows[1].archive_reason, 'Job closed/expired');
+  assert.equal(resetResult.rebuilt.length, 1);
+  assert.equal(resetResult.rebuilt[0].language, 'he');
 });

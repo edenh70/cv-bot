@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { isAuthenticated } from '@/lib/auth';
 import { analyzeSingleJobUrl } from '@/lib/pipeline';
 
-export const maxDuration = 60;
+export const maxDuration = 180;
 
 const analyzeSchema = z.object({
   url: z.string().trim().min(5, 'Please paste a valid job posting URL.'),

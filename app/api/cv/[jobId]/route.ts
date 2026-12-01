@@ -10,7 +10,10 @@ import {
   convertDocxToPdf,
   PdfConverterNotConfiguredError,
 } from '@/lib/docx-to-pdf';
-import { getActiveMasterCv } from '@/lib/master-cv-store';
+import {
+  getMasterCvForLanguage,
+  normalizeMasterCvLanguage,
+} from '@/lib/master-cv-store';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import type { TailoredCV, TailoringDiffMap } from '@/lib/types';
 
@@ -40,7 +43,7 @@ export async function GET(
     const { data: job, error } = await supabase
       .from('jobs')
       .select(
-        'id, company, status, validation_error, tailored_cv_json, tailoring_diffs_json, tailored_docx_base64, tailored_pdf_base64',
+        'id, company, language, status, validation_error, tailored_cv_json, tailoring_diffs_json, tailored_docx_base64, tailored_pdf_base64',
       )
       .eq('id', jobId)
       .maybeSingle();
@@ -79,17 +82,9 @@ export async function GET(
         if (check.valid) return cachedDocx;
       }
 
-      const { template, profile } = await getActiveMasterCv();
-      if (!profile?.original_file_base64) {
-        throw new Error(
-          'Upload your .docx Master CV template first in Add & Sources.',
-        );
-      }
-
-      const originalBuffer = Buffer.from(
-        profile.original_file_base64,
-        'base64',
-      );
+      const jobLang = normalizeMasterCvLanguage(job.language);
+      const { template, docxBuffer: originalBuffer } =
+        await getMasterCvForLanguage(jobLang, { forceLiveSync: false });
       const diffs = job.tailoring_diffs_json as TailoringDiffMap | null;
       if (diffs && Object.keys(diffs).length > 0) {
         const { docxBuffer } = await patchDocxWithReplacements(
@@ -115,7 +110,7 @@ export async function GET(
           'Content-Type':
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           'Content-Disposition': `attachment; filename="Eden_Hadad_CV_${safeCompany}.docx"`,
-          'Cache-Control': 'private, no-store',
+          'Cache-Control': 'private, no-store, max-age=0',
         },
       });
     }
@@ -178,7 +173,7 @@ export async function GET(
       headers: {
         'Content-Type': 'application/pdf',
         'Content-Disposition': `${disposition}; filename="${filename}"`,
-        'Cache-Control': 'private, no-store',
+        'Cache-Control': 'private, no-store, max-age=0',
       },
     });
   } catch (error) {

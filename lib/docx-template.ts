@@ -11,10 +11,16 @@ export interface DocxLayoutMeta extends CvLayoutMeta {
   hasSummaryHeading: boolean;
   accentColor?: string;
   inlineHeaderContact?: boolean;
+  isRtl?: boolean;
 }
 
 const SKIP_PARAGRAPH_TAG_REGEX =
   /<w:hyperlink\b|<w:drawing\b|<w:pict\b|<mc:AlternateContent\b/;
+
+const BIDI_CONTROL_REGEX = /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+const HEBREW_CHAR_REGEX = /[\u0590-\u05EA]/;
+const LATIN_TECH_PHRASE_REGEX =
+  /([A-Za-z0-9][A-Za-z0-9+.#/_&-]*(?:\s+[A-Za-z0-9][A-Za-z0-9+.#/_&-]*)*)/g;
 
 function decodeXmlEntities(input: string): string {
   return input
@@ -35,7 +41,19 @@ function escapeXml(input: string): string {
 }
 
 export function normalizeForMatch(text: string): string {
-  return text.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+  return text
+    .replace(/\u00A0/g, ' ')
+    .replace(BIDI_CONTROL_REGEX, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeFuzzyPunctuation(text: string): string {
+  return normalizeForMatch(text)
+    .replace(/[–—−]/g, '-')
+    .replace(/[""״]/g, '"')
+    .replace(/[''׳]/g, "'")
+    .replace(/\.+$/, '');
 }
 
 function extractParagraphPlainText(pXml: string): string {
@@ -142,16 +160,24 @@ export async function extractDocxInfo(
 
   for (const p of paragraphs) {
     const upper = p.toUpperCase();
-    if (/^(PROFESSIONAL\s+SUMMARY|SUMMARY|PROFILE)$/.test(upper)) {
+    if (
+      /^(PROFESSIONAL\s+SUMMARY|SUMMARY|PROFILE)$/.test(upper) ||
+      /^(תמצית|פרופיל(\s+מקצועי)?|אודות|תקציר(\s+מקצועי)?)$/.test(p)
+    ) {
       hasSummaryHeading = true;
     } else if (
-      /^(PROFESSIONAL\s+EXPERIENCE|WORK\s+EXPERIENCE|EXPERIENCE)$/.test(upper)
+      /^(PROFESSIONAL\s+EXPERIENCE|WORK\s+EXPERIENCE|EXPERIENCE)$/.test(upper) ||
+      /^(ניסיון\s+תעסוקתי|ניסיון\s+מקצועי|ניסיון)$/.test(p)
     ) {
       if (!sectionOrder.includes('experience')) sectionOrder.push('experience');
-    } else if (/^(EDUCATION|EDUCATION\s*&\s*TRAINING)$/.test(upper)) {
+    } else if (
+      /^(EDUCATION|EDUCATION\s*&\s*TRAINING)$/.test(upper) ||
+      /^(השכלה(\s+וקורסים)?|השכלה\s+אקדמית|לימודים)$/.test(p)
+    ) {
       if (!sectionOrder.includes('education')) sectionOrder.push('education');
     } else if (
-      /^(TECHNICAL\s+TOOLBOX|TECHNICAL\s+SKILLS|SKILLS|TOOLBOX)$/.test(upper)
+      /^(TECHNICAL\s+TOOLBOX|TECHNICAL\s+SKILLS|SKILLS|TOOLBOX)$/.test(upper) ||
+      /^(כישורים(\s+טכניים)?|כלים\s+טכנולוגיים|מיומנויות|ידע\s+טכני|טכנולוגיות)$/.test(p)
     ) {
       if (!sectionOrder.includes('toolbox')) sectionOrder.push('toolbox');
     }
@@ -166,6 +192,13 @@ export async function extractDocxInfo(
   const inlineHeaderContact = Boolean(
     paragraphs[1] && paragraphs[1].includes('|') && /@|\d{3}/.test(paragraphs[1]),
   );
+
+  const hebrewParagraphsCount = paragraphs.filter((p) =>
+    HEBREW_CHAR_REGEX.test(p),
+  ).length;
+  const isRtl =
+    /<w:bidi\b(?![^>]*w:val="(?:0|false)")/.test(xml) ||
+    hebrewParagraphsCount >= 2;
 
   let accentColor: string | undefined;
   const colorMatches = xml.matchAll(/<w:color\b[^>]*w:val="([0-9A-Fa-f]{6})"/g);
@@ -183,6 +216,7 @@ export async function extractDocxInfo(
       hasSummaryHeading,
       accentColor,
       inlineHeaderContact,
+      isRtl,
     },
   };
 }
@@ -192,11 +226,16 @@ function paragraphMatchesTarget(paragraphText: string, targetText: string): bool
   const tNorm = normalizeForMatch(targetText);
   if (!pNorm || !tNorm) return false;
   if (pNorm === tNorm) return true;
-  if (pNorm.length >= 45 && tNorm.length >= 45) {
-    const prefixLen = Math.min(45, pNorm.length, tNorm.length);
+
+  const pFuzzy = normalizeFuzzyPunctuation(pNorm);
+  const tFuzzy = normalizeFuzzyPunctuation(tNorm);
+  if (pFuzzy === tFuzzy) return true;
+
+  if (pFuzzy.length >= 30 && tFuzzy.length >= 30) {
+    const prefixLen = Math.min(35, pFuzzy.length, tFuzzy.length);
     return (
-      pNorm.startsWith(tNorm.slice(0, prefixLen)) ||
-      tNorm.startsWith(pNorm.slice(0, prefixLen))
+      pFuzzy.startsWith(tFuzzy.slice(0, prefixLen)) ||
+      tFuzzy.startsWith(pFuzzy.slice(0, prefixLen))
     );
   }
   return false;
@@ -325,12 +364,12 @@ export function sanitizeSurgicalReplacements(
     // Guarantee exact "Category:" prefix stays untouched on toolbox entries
     if (block.section === 'toolbox') {
       const origColon = canonicalOriginal.indexOf(':');
-      if (origColon > 0 && origColon < 45) {
+      if (origColon > 0 && origColon < 50) {
         const expectedPrefix = canonicalOriginal.slice(0, origColon + 1);
         if (!tailoredNorm.startsWith(expectedPrefix)) {
           const tColon = tailoredNorm.indexOf(':');
           const itemsPart =
-            tColon >= 0 && tColon < 45
+            tColon >= 0 && tColon < 50
               ? tailoredNorm.slice(tColon + 1).trim()
               : tailoredNorm;
           tailoredNorm = `${expectedPrefix} ${itemsPart}`;
@@ -378,19 +417,107 @@ function findMatchingReplacement(
   return undefined;
 }
 
+function ensureRtlParagraphProps(pPr: string): string {
+  if (/<w:bidi\b(?![^>]*w:val="(?:0|false)")/.test(pPr)) {
+    return pPr;
+  }
+  if (!pPr) {
+    return '<w:pPr><w:bidi/></w:pPr>';
+  }
+  const stripped = pPr.replace(/<w:bidi\b[^>]*\/?>/g, '');
+  return stripped.replace('<w:pPr>', '<w:pPr><w:bidi/>');
+}
+
+function withRtlRunProp(rPr: string): string {
+  if (!rPr) {
+    return '<w:rPr><w:rtl/></w:rPr>';
+  }
+  if (/<w:rtl\b(?![^>]*w:val="(?:0|false)")/.test(rPr)) {
+    return rPr;
+  }
+  const stripped = rPr.replace(/<w:rtl\b[^>]*\/?>/g, '');
+  return stripped.replace(/<\/w:rPr>$/, '<w:rtl/></w:rPr>');
+}
+
+function withoutRtlRunProp(rPr: string): string {
+  if (!rPr) return '';
+  const stripped = rPr.replace(/<w:rtl\b[^>]*\/?>/g, '');
+  return stripped === '<w:rPr></w:rPr>' ? '' : stripped;
+}
+
+function pickBodyRunProps(runs: Array<{ rPr: string; text: string }>): string {
+  if (runs.length === 0) return '';
+  let bestNonBold: { rPr: string; len: number } | null = null;
+  let bestAny: { rPr: string; len: number } | null = null;
+
+  for (const run of runs) {
+    const len = run.text.trim().length;
+    if (len === 0) continue;
+    if (!bestAny || len > bestAny.len) {
+      bestAny = { rPr: run.rPr, len };
+    }
+    if (!/<w:b\b/.test(run.rPr) && (!bestNonBold || len > bestNonBold.len)) {
+      bestNonBold = { rPr: run.rPr, len };
+    }
+  }
+
+  return bestNonBold?.rPr ?? bestAny?.rPr ?? runs[0].rPr;
+}
+
+function buildBidiRunsXml(text: string, baseRPr: string): string {
+  const rtlRPr = withRtlRunProp(baseRPr);
+  const ltrRPr = withoutRtlRunProp(baseRPr);
+  const segments: Array<{ text: string; isLtr: boolean }> = [];
+
+  let lastIndex = 0;
+  LATIN_TECH_PHRASE_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LATIN_TECH_PHRASE_REGEX.exec(text)) !== null) {
+    const phrase = match[1];
+    if (!/[A-Za-z]/.test(phrase)) {
+      continue;
+    }
+    if (match.index > lastIndex) {
+      segments.push({ text: text.slice(lastIndex, match.index), isLtr: false });
+    }
+    segments.push({ text: phrase, isLtr: true });
+    lastIndex = match.index + phrase.length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ text: text.slice(lastIndex), isLtr: false });
+  }
+
+  if (segments.length === 0) {
+    return `<w:r>${rtlRPr}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+  }
+
+  return segments
+    .filter((seg) => seg.text.length > 0)
+    .map(
+      (seg) =>
+        `<w:r>${seg.isLtr ? ltrRPr : rtlRPr}<w:t xml:space="preserve">${escapeXml(seg.text)}</w:t></w:r>`,
+    )
+    .join('');
+}
+
 function rebuildParagraphXml(pXml: string, newText: string): string {
   const openTagMatch = pXml.match(/^<w:p\b[^>]*>/);
   const openTag = openTagMatch ? openTagMatch[0] : '<w:p>';
   const pPrMatch = pXml.match(/<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/);
-  const pPr = pPrMatch ? pPrMatch[0] : '';
+  const rawPPr = pPrMatch ? pPrMatch[0] : '';
 
   const runs = extractRunInfo(pXml);
+  const isRtlParagraph =
+    /<w:bidi\b(?![^>]*w:val="(?:0|false)")/.test(rawPPr) ||
+    HEBREW_CHAR_REGEX.test(newText);
+  const pPr = isRtlParagraph ? ensureRtlParagraphProps(rawPPr) : rawPPr;
+
   const colonIdx = newText.indexOf(':');
 
   // Preserve bold label + regular body formatting on "Label: Value" rows (e.g. Toolbox)
   if (
     colonIdx > 0 &&
-    colonIdx < 45 &&
+    colonIdx < 50 &&
     runs.length >= 2 &&
     /<w:b\b/.test(runs[0].rPr) &&
     !/<w:b\b/.test(runs[1].rPr) &&
@@ -398,11 +525,21 @@ function rebuildParagraphXml(pXml: string, newText: string): string {
   ) {
     const labelPart = newText.slice(0, colonIdx + 1);
     const valuePart = newText.slice(colonIdx + 1);
+    if (isRtlParagraph) {
+      const labelXml = HEBREW_CHAR_REGEX.test(labelPart)
+        ? buildBidiRunsXml(labelPart, runs[0].rPr)
+        : `<w:r>${withoutRtlRunProp(runs[0].rPr)}<w:t xml:space="preserve">${escapeXml(labelPart)}</w:t></w:r>`;
+      const valueXml = buildBidiRunsXml(valuePart, runs[1].rPr);
+      return `${openTag}${pPr}${labelXml}${valueXml}</w:p>`;
+    }
     return `${openTag}${pPr}<w:r>${runs[0].rPr}<w:t xml:space="preserve">${escapeXml(labelPart)}</w:t></w:r><w:r>${runs[1].rPr}<w:t xml:space="preserve">${escapeXml(valuePart)}</w:t></w:r></w:p>`;
   }
 
-  const primaryRPr = runs[0]?.rPr ?? '';
-  return `${openTag}${pPr}<w:r>${primaryRPr}<w:t xml:space="preserve">${escapeXml(newText)}</w:t></w:r></w:p>`;
+  const bodyRPr = pickBodyRunProps(runs);
+  if (isRtlParagraph) {
+    return `${openTag}${pPr}${buildBidiRunsXml(newText, bodyRPr)}</w:p>`;
+  }
+  return `${openTag}${pPr}<w:r>${bodyRPr}<w:t xml:space="preserve">${escapeXml(newText)}</w:t></w:r></w:p>`;
 }
 
 /**

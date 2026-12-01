@@ -453,7 +453,10 @@ export function extractNavigationFromMarkdown(
   };
 }
 
-async function scrapeDirectHtml(normalizedUrl: string): Promise<string> {
+async function scrapeDirectHtml(
+  normalizedUrl: string,
+  timeoutMs = 8000,
+): Promise<string> {
   const response = await fetch(normalizedUrl, {
     method: 'GET',
     headers: {
@@ -464,7 +467,7 @@ async function scrapeDirectHtml(normalizedUrl: string): Promise<string> {
       'Accept-Language': 'he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7',
     },
     redirect: 'follow',
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(timeoutMs),
     cache: 'no-store',
   });
 
@@ -488,7 +491,10 @@ async function scrapeDirectHtml(normalizedUrl: string): Promise<string> {
   return bounded;
 }
 
-async function fetchJinaMarkdown(normalizedUrl: string): Promise<string> {
+async function fetchJinaMarkdown(
+  normalizedUrl: string,
+  timeoutMs = 12000,
+): Promise<string> {
   const jinaEndpoint = `https://r.jina.ai/${normalizedUrl}`;
   const headers: Record<string, string> = {
     Accept: 'text/markdown',
@@ -502,7 +508,7 @@ async function fetchJinaMarkdown(normalizedUrl: string): Promise<string> {
   const response = await fetch(jinaEndpoint, {
     method: 'GET',
     headers,
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(timeoutMs),
     cache: 'no-store',
   });
 
@@ -526,6 +532,7 @@ async function fetchJinaMarkdown(normalizedUrl: string): Promise<string> {
 export async function scrapePageWithJina(
   url: string,
   maxChars = 45000,
+  options?: { jinaTimeoutMs?: number; directTimeoutMs?: number },
 ): Promise<ScrapedPageResult> {
   const normalizedUrl = normalizeAndValidateUrl(url);
 
@@ -534,7 +541,10 @@ export async function scrapePageWithJina(
   let jinaBlockMsg: string | null = null;
 
   try {
-    const candidate = await fetchJinaMarkdown(normalizedUrl);
+    const candidate = await fetchJinaMarkdown(
+      normalizedUrl,
+      options?.jinaTimeoutMs,
+    );
     jinaBlockMsg = detectBotBlock(candidate);
     if (!jinaBlockMsg) {
       fullMarkdown = candidate;
@@ -546,7 +556,10 @@ export async function scrapePageWithJina(
   // Fallback to direct HTML fetch when Jina returns 422, times out, or hits Cloudflare
   if (!fullMarkdown) {
     try {
-      const directCandidate = await scrapeDirectHtml(normalizedUrl);
+      const directCandidate = await scrapeDirectHtml(
+        normalizedUrl,
+        options?.directTimeoutMs,
+      );
       const directBlock = detectBotBlock(directCandidate);
       if (!directBlock || !jinaBlockMsg) {
         fullMarkdown = directCandidate;
@@ -592,7 +605,8 @@ export async function scrapePageWithJina(
 export async function scrapeUrlWithJina(
   url: string,
   maxChars = 25000,
+  options?: { jinaTimeoutMs?: number; directTimeoutMs?: number },
 ): Promise<string> {
-  const result = await scrapePageWithJina(url, maxChars);
+  const result = await scrapePageWithJina(url, maxChars, options);
   return result.markdown;
 }

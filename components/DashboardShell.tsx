@@ -14,6 +14,7 @@ import {
   Inbox,
   Sparkles,
   AlertCircle,
+  X,
 } from 'lucide-react';
 import { JobCard } from './JobCard';
 import { QuickAddAndSourcesTab } from './QuickAddAndSourcesTab';
@@ -23,10 +24,10 @@ import { DEFAULT_GOOGLE_SHEET_URL } from '@/lib/google-sheet';
 import type {
   JobRecord,
   JobStatus,
-  MasterCvProfilePublic,
+  MasterCvSlotsMap,
+  ResetOpenJobsResult,
   ScanResultSummary,
   SourceRecord,
-  TailoredCV,
 } from '@/lib/types';
 
 type TabKey = 'feed' | 'sources' | 'applied';
@@ -42,14 +43,17 @@ export function DashboardShell() {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [sources, setSources] = useState<SourceRecord[]>([]);
   const [sheetUrl, setSheetUrl] = useState<string>(DEFAULT_GOOGLE_SHEET_URL);
-  const [hasCustomCv, setHasCustomCv] = useState(false);
-  const [hasOriginalDocx, setHasOriginalDocx] = useState(false);
-  const [masterProfile, setMasterProfile] = useState<MasterCvProfilePublic | null>(null);
-  const [masterTemplate, setMasterTemplate] = useState<TailoredCV | null>(null);
+  const [masterSlots, setMasterSlots] = useState<MasterCvSlotsMap | null>(null);
+  const [serviceAccountEmail, setServiceAccountEmail] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  // Open jobs liveness check + rebuild state
+  const [resettingOpen, setResettingOpen] = useState(false);
+  const [resetSummary, setResetSummary] = useState<ResetOpenJobsResult | null>(null);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   // On-demand Agent Scan Prompt state (Daily Feed)
   const [scanPrompt, setScanPrompt] = useState('');
@@ -99,10 +103,8 @@ export function DashboardShell() {
       }
       if (masterRes.ok) {
         const masterData = await masterRes.json();
-        setHasCustomCv(Boolean(masterData.hasCustomCv));
-        setHasOriginalDocx(Boolean(masterData.hasOriginalDocx));
-        setMasterProfile(masterData.profile ?? null);
-        setMasterTemplate(masterData.template ?? null);
+        setMasterSlots(masterData.templates ?? null);
+        setServiceAccountEmail(masterData.serviceAccountEmail ?? null);
       }
     } finally {
       setLoading(false);
@@ -265,6 +267,87 @@ export function DashboardShell() {
       return dateB - dateA;
     });
 
+  const enConfigured = Boolean(masterSlots?.en?.configured);
+  const heConfigured = Boolean(masterSlots?.he?.configured);
+  const missingTemplatesLabel =
+    !enConfigured && !heConfigured
+      ? 'English (EN) & Hebrew (HE) CV templates'
+      : !heConfigured
+        ? 'Hebrew (HE) CV template'
+        : !enConfigured
+          ? 'English (EN) CV template'
+          : null;
+
+  async function handleResetOpenJobs() {
+    if (resettingOpen || pendingJobs.length === 0) return;
+    setResettingOpen(true);
+    setResetError(null);
+    setResetSummary(null);
+
+    try {
+      let targetIds: string[] | undefined = pendingJobs.map((j) => j.id);
+      let aggregated: ResetOpenJobsResult | null = null;
+
+      for (let round = 0; round < 20; round++) {
+        const res = await fetch('/api/jobs/reset-open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobIds: targetIds,
+            batchSize: 3,
+          }),
+        });
+
+        const chunk = (await res.json().catch(() => null)) as
+          | (ResetOpenJobsResult & { error?: string })
+          | null;
+
+        if (!res.ok || !chunk) {
+          setResetError(chunk?.error || `Failed to reset open jobs (${res.status}).`);
+          break;
+        }
+
+        if (chunk.updatedJobs?.length) {
+          const updatedMap = new Map(chunk.updatedJobs.map((u) => [u.id, u]));
+          setJobs((prev) => prev.map((j) => updatedMap.get(j.id) ?? j));
+        }
+
+        aggregated = aggregated
+          ? {
+              totalOpen: aggregated.totalOpen,
+              processed: aggregated.processed + chunk.processed,
+              remainingJobIds: chunk.remainingJobIds,
+              archived: [...aggregated.archived, ...chunk.archived],
+              rebuilt: [...aggregated.rebuilt, ...chunk.rebuilt],
+              skippedMissingTemplate: [
+                ...aggregated.skippedMissingTemplate,
+                ...chunk.skippedMissingTemplate,
+              ],
+              errors: [...aggregated.errors, ...chunk.errors],
+              updatedJobs: [...aggregated.updatedJobs, ...chunk.updatedJobs],
+            }
+          : chunk;
+
+        setResetSummary(aggregated);
+
+        if (!chunk.remainingJobIds || chunk.remainingJobIds.length === 0) {
+          break;
+        }
+        targetIds = chunk.remainingJobIds;
+      }
+
+      if (aggregated) {
+        showToast(
+          `Checked ${aggregated.processed}: ${aggregated.rebuilt.length} rebuilt, ${aggregated.archived.length} archived`,
+        );
+      }
+    } catch {
+      setResetError('Network error while checking and rebuilding open jobs.');
+    } finally {
+      setResettingOpen(false);
+    }
+  }
+
   return (
     <div className="min-h-dvh pb-24">
       {/* Sticky Top App Bar */}
@@ -400,34 +483,98 @@ export function DashboardShell() {
                   {feedScanSummary && <ScanReportBox summary={feedScanSummary} />}
                 </form>
 
-                {!hasOriginalDocx && (
+                {masterSlots && missingTemplatesLabel && (
                   <button
                     type="button"
                     onClick={() => setActiveTab('sources')}
                     className="flex w-full items-center justify-between rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-left text-xs font-medium text-amber-800 transition hover:bg-amber-100 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300"
                   >
                     <span>
-                      {hasCustomCv
-                        ? 'Re-upload your .docx CV once to unlock exact original Word formatting.'
-                        : 'Using default profile. Upload your actual .docx CV for exact formatting.'}
+                      Missing {missingTemplatesLabel}. Upload a .docx or link a Google Doc for bilingual tailoring.
                     </span>
-                    <span className="ml-2 shrink-0 font-bold underline">Upload &rarr;</span>
+                    <span className="ml-2 shrink-0 font-bold underline">Configure &rarr;</span>
                   </button>
                 )}
 
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                     Pending Review ({readyCount}
                     {failedCount > 0 ? ` · ${failedCount} Blocked` : ''})
                   </h2>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('sources')}
-                    className="text-xs font-semibold text-[#003366] hover:underline dark:text-sky-400"
-                  >
-                    + Paste URL / Sources
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    {pendingJobs.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={resettingOpen}
+                        onClick={handleResetOpenJobs}
+                        title="Check job URLs for closed postings and rebuild live CVs"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${resettingOpen ? 'animate-spin' : ''}`}
+                        />
+                        <span>
+                          {resettingOpen ? 'Rebuilding...' : 'Check & Rebuild All'}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('sources')}
+                      className="text-xs font-semibold text-[#003366] hover:underline dark:text-sky-400"
+                    >
+                      + Paste URL / Sources
+                    </button>
+                  </div>
                 </div>
+
+                {resetError && (
+                  <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{resetError}</span>
+                  </div>
+                )}
+
+                {resetSummary && (
+                  <div className="rounded-xl border border-sky-200 bg-sky-50/80 p-3 text-xs text-slate-700 dark:border-sky-800/60 dark:bg-sky-950/30 dark:text-slate-200">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[#003366] dark:text-sky-300">
+                        Open Jobs Check &amp; Rebuild ({resetSummary.processed}/{resetSummary.totalOpen})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setResetSummary(null)}
+                        aria-label="Dismiss reset summary"
+                        className="rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                      <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                        Rebuilt: {resetSummary.rebuilt.length}
+                      </span>
+                      <span className="font-semibold text-amber-700 dark:text-amber-300">
+                        Archived (Closed): {resetSummary.archived.length}
+                      </span>
+                      {resetSummary.skippedMissingTemplate.length > 0 && (
+                        <span className="font-semibold text-rose-700 dark:text-rose-300">
+                          Skipped (Missing Template): {resetSummary.skippedMissingTemplate.length}
+                        </span>
+                      )}
+                      {resetSummary.errors.length > 0 && (
+                        <span className="font-semibold text-rose-700 dark:text-rose-300">
+                          Errors: {resetSummary.errors.length}
+                        </span>
+                      )}
+                    </div>
+                    {resetSummary.skippedMissingTemplate.length > 0 && (
+                      <p className="mt-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                        Configure the missing template in Add &amp; Sources, then run Check &amp; Rebuild All again.
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {pendingJobs.length === 0 ? (
                   <div className="rounded-2xl border border-dashed border-slate-300 bg-white/80 p-8 text-center dark:border-slate-800 dark:bg-slate-900/50">
@@ -452,7 +599,6 @@ export function DashboardShell() {
                     <JobCard
                       key={job.id}
                       job={job}
-                      hasOriginalDocx={hasOriginalDocx}
                       onStatusChange={handleStatusChange}
                       onJobUpdated={(updatedJob) => {
                         setJobs((prev) =>
@@ -470,20 +616,14 @@ export function DashboardShell() {
               <QuickAddAndSourcesTab
                 sources={sources}
                 sheetUrl={sheetUrl}
-                hasCustomCv={hasCustomCv}
-                hasOriginalDocx={hasOriginalDocx}
-                masterProfile={masterProfile}
-                masterTemplate={masterTemplate}
-                onMasterCvUpdated={(payload) => {
-                  setHasCustomCv(payload.hasCustomCv);
-                  setHasOriginalDocx(payload.hasOriginalDocx);
-                  setMasterProfile(payload.profile);
-                  setMasterTemplate(payload.template);
-                  showToast(
-                    payload.hasCustomCv
-                      ? 'Master CV template updated'
-                      : 'Reset to default Master CV',
-                  );
+                masterSlots={masterSlots}
+                serviceAccountEmail={serviceAccountEmail}
+                onMasterSlotsUpdated={(payload) => {
+                  setMasterSlots(payload.templates);
+                  setServiceAccountEmail(payload.serviceAccountEmail);
+                  if (payload.message) {
+                    showToast(payload.message);
+                  }
                 }}
                 onJobAnalyzed={handleJobAnalyzed}
                 onScanComplete={handleScanComplete}
@@ -503,7 +643,6 @@ export function DashboardShell() {
                 </h2>
                 <AppliedHistoryTab
                   jobs={appliedJobs}
-                  hasOriginalDocx={hasOriginalDocx}
                   onStatusChange={handleStatusChange}
                 />
               </div>

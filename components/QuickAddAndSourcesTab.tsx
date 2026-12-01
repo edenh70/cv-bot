@@ -19,24 +19,20 @@ import { MasterCvCard } from './MasterCvCard';
 import { ScanReportBox, mergeScanSummaries } from './ScanReportBox';
 import type {
   JobRecord,
-  MasterCvProfilePublic,
+  MasterCvSlotsMap,
   ScanResultSummary,
   SourceRecord,
-  TailoredCV,
 } from '@/lib/types';
 
 interface QuickAddAndSourcesTabProps {
   sources: SourceRecord[];
   sheetUrl: string;
-  hasCustomCv: boolean;
-  hasOriginalDocx: boolean;
-  masterProfile: MasterCvProfilePublic | null;
-  masterTemplate: TailoredCV | null;
-  onMasterCvUpdated: (payload: {
-    hasCustomCv: boolean;
-    hasOriginalDocx: boolean;
-    profile: MasterCvProfilePublic | null;
-    template: TailoredCV;
+  masterSlots: MasterCvSlotsMap | null;
+  serviceAccountEmail: string | null;
+  onMasterSlotsUpdated: (payload: {
+    templates: MasterCvSlotsMap;
+    serviceAccountEmail: string | null;
+    message?: string;
   }) => void;
   onJobAnalyzed: (job: JobRecord, alreadyExisted: boolean) => void;
   onScanComplete: (summary: ScanResultSummary) => void;
@@ -62,11 +58,9 @@ function formatLastScanned(iso: string | null): string {
 export function QuickAddAndSourcesTab({
   sources,
   sheetUrl,
-  hasCustomCv,
-  hasOriginalDocx,
-  masterProfile,
-  masterTemplate,
-  onMasterCvUpdated,
+  masterSlots,
+  serviceAccountEmail,
+  onMasterSlotsUpdated,
   onJobAnalyzed,
   onScanComplete,
   onSourcesChanged,
@@ -281,13 +275,11 @@ export function QuickAddAndSourcesTab({
 
   return (
     <div className="space-y-5">
-      {/* Section 0: Master CV Upload & Template */}
+      {/* Section 0: Bilingual Master CV Upload & Live Google Docs Sync */}
       <MasterCvCard
-        hasCustomCv={hasCustomCv}
-        hasOriginalDocx={hasOriginalDocx}
-        profile={masterProfile}
-        template={masterTemplate}
-        onUpdated={onMasterCvUpdated}
+        slots={masterSlots}
+        serviceAccountEmail={serviceAccountEmail}
+        onUpdated={onMasterSlotsUpdated}
       />
 
       {/* Section 1: Paste Single Job URL */}
@@ -353,9 +345,20 @@ export function QuickAddAndSourcesTab({
                     : 'Tailored CV Ready!'}
                 </span>
               </div>
-              <span className="rounded-lg bg-white px-2 py-0.5 text-xs font-bold text-emerald-700 dark:bg-slate-900 dark:text-emerald-300">
-                {analyzedResult.job.match_score}/10
-              </span>
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                    analyzedResult.job.language === 'he'
+                      ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/70 dark:text-teal-300'
+                      : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300'
+                  }`}
+                >
+                  {(analyzedResult.job.language || 'en').toUpperCase()}
+                </span>
+                <span className="rounded-lg bg-white px-2 py-0.5 text-xs font-bold text-emerald-700 dark:bg-slate-900 dark:text-emerald-300">
+                  {analyzedResult.job.match_score}/10
+                </span>
+              </div>
             </div>
             <p className="mt-1 text-xs font-semibold text-slate-900 dark:text-white">
               {analyzedResult.job.company} &mdash; {analyzedResult.job.title}

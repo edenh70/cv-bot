@@ -8,7 +8,12 @@ import {
 } from './docx-template';
 import { convertDocxToPdf, type DocxToPdfConverter } from './docx-to-pdf';
 import { shortenSurgicalReplacements } from './gemini';
-import type { TailorableBlock, TailoredCV, TailoringDiffMap } from './types';
+import type {
+  CvLanguage,
+  TailorableBlock,
+  TailoredCV,
+  TailoringDiffMap,
+} from './types';
 
 export const CV_PDF_BOUNDS = {
   MIN_BYTES: 2_500,
@@ -150,6 +155,7 @@ export function validateTailoredCvContent(
   cv: TailoredCV,
   meta?: ValidatedCvMetadata,
   masterTemplate?: TailoredCV,
+  expectedLanguage?: CvLanguage,
 ): CvContentValidationResult {
   const errors: string[] = [];
 
@@ -248,6 +254,18 @@ export function validateTailoredCvContent(
     }
   }
 
+  if (expectedLanguage === 'he') {
+    const bodyCombined = [
+      cv.summary ?? '',
+      ...(cv.experience ?? []).flatMap((e) => e.bullets ?? []),
+    ].join(' ');
+    if (!HEBREW_CHAR_PATTERN.test(bodyCombined)) {
+      errors.push(
+        'Hebrew CV validation failed: tailored CV body contains no Hebrew text.',
+      );
+    }
+  }
+
   if (meta) {
     if (
       meta.match_score !== undefined &&
@@ -308,6 +326,7 @@ export async function buildAndValidateTemplateCv(params: {
   masterTemplate: TailoredCV;
   allowedBlocks: TailorableBlock[];
   replacements: TailoringDiffMap;
+  language?: CvLanguage;
   meta?: ValidatedCvMetadata;
   convertDocxToPdfFn?: DocxToPdfConverter;
   shortenReplacementsFn?: (current: TailoringDiffMap) => Promise<TailoringDiffMap>;
@@ -316,6 +335,7 @@ export async function buildAndValidateTemplateCv(params: {
     originalDocxBuffer,
     masterTemplate,
     allowedBlocks,
+    language,
     meta,
     convertDocxToPdfFn = convertDocxToPdf,
   } = params;
@@ -327,6 +347,7 @@ export async function buildAndValidateTemplateCv(params: {
         replacements: current,
         allowedBlocks,
         targetReductionRatio: 0.82,
+        language,
       }));
 
   let currentReplacements = { ...params.replacements };
@@ -344,7 +365,12 @@ export async function buildAndValidateTemplateCv(params: {
     masterTemplate,
   );
 
-  const contentCheck = validateTailoredCvContent(currentCv, meta, masterTemplate);
+  const contentCheck = validateTailoredCvContent(
+    currentCv,
+    meta,
+    masterTemplate,
+    language,
+  );
   if (!contentCheck.valid) {
     throw new CvValidationError(contentCheck.errors);
   }
