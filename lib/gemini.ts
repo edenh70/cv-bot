@@ -10,6 +10,7 @@ import {
 import { getDefaultMasterCvTemplate, MASTER_CV } from './master-cv';
 import {
   CV_LIMITS,
+  coverLetterResponseSchema,
   jobAnalysisResponseSchema,
   jobExtractionResponseSchema,
   sanitizeTailoredCV,
@@ -18,6 +19,7 @@ import {
   surgicalJobAnalysisResponseSchema,
   uploadedCvParseResponseSchema,
 } from './cv-schema';
+import { validateLetterContent } from './letter-pdf';
 import { isKnownExternalAtsHost, resolveCandidateUrl } from './jina';
 import type {
   CvLanguage,
@@ -787,5 +789,135 @@ export async function analyzeAndTailorJob(
     changes_made: validated.changes_made,
     replacements: {},
     tailored_cv_json: sanitized,
+  };
+}
+
+/**
+ * Generates an authentic, grounded, anti-AI-slop Cover Letter and Personal Note
+ * matching the job's language (`en` or `he`, using masculine first-person in Hebrew).
+ */
+export async function generateCoverLetterAndNote(params: {
+  company: string;
+  title: string;
+  language: CvLanguage;
+  jobDescription: string;
+  tailoredCv: TailoredCV;
+}): Promise<{ coverLetter: string; personalNote: string }> {
+  const ai = getGeminiClient();
+  const isHe = params.language === 'he';
+
+  const cvHighlights = [
+    `Candidate: ${params.tailoredCv.name || MASTER_CV.name}`,
+    `Summary: ${params.tailoredCv.summary}`,
+    `Experience:`,
+    ...params.tailoredCv.experience.map(
+      (exp) =>
+        `- ${exp.role} at ${exp.company} (${exp.period}): ${exp.bullets.slice(0, 3).join(' ')}`,
+    ),
+    `Toolbox: ${params.tailoredCv.toolbox.map((t) => `${t.category}: ${t.items}`).join(' | ')}`,
+    `Education: ${params.tailoredCv.education.join(' | ')}`,
+  ].join('\n');
+
+  const languageRules = isHe
+    ? [
+        `LANGUAGE: Write BOTH "cover_letter" and "personal_note" in natural, grounded, everyday professional Hebrew (keep tech keywords like SQL, Python, Power BI, Tableau, BigQuery, AI in English).`,
+        `GENDER (MANDATORY): Write strictly in masculine first-person singular ("עבדתי", "בניתי", "התחתנתי לאחרונה", "אני מחפש", "אוכל לתרום").`,
+        `TONE: Direct, sharp, humble, human — zero robotic HR-speak. BANNED clichés: "בהתרגשות רבה", "בסביבה דינמית", "בעל תשוקה עזה", "נכס יקר ערך", "סינרגיה", "הזדמנות פז", "אשמח להביא את ניסיוני העשיר".`,
+        `GREETING & SIGN-OFF: Start cover_letter with "שלום רב," or "היי לצוות הגיוס ב-${params.company}," and end with "בברכה,\nעדן חדד".`,
+      ]
+    : [
+        `LANGUAGE: Write BOTH "cover_letter" and "personal_note" in clear, natural, grounded English.`,
+        `TONE: Direct, sharp, human — write like a real person, not an AI template. BANNED clichés: "I am writing to express", "keen interest", "thrilled to apply", "excited to apply", "dynamic environment", "synergy", "leveraging my extensive", "extensive background", "proven track record", "hit the ground running", "invaluable asset", "delve", "tapestry", "passionate professional".`,
+        `GREETING & SIGN-OFF: Start cover_letter with "Hi ${params.company} team," (or "Hello,") and end with "Best,\nEden Hadad".`,
+      ];
+
+  const basePrompt = [
+    `You are helping Eden Hadad (Data Analyst with 5+ years experience across Shufersal e-commerce, Montara startup, and independent/freelance data & AI consulting) write a tailored Cover Letter and an ultra-short Personal Note for a specific role.`,
+    ``,
+    ...languageRules,
+    ``,
+    `COVER LETTER STRUCTURE ("cover_letter", ~160-220 words, must fit comfortably on 1 page):`,
+    `1. Greeting.`,
+    `2. 1-2 short, concrete paragraphs on professional fit for ${params.title} at ${params.company}: reference specific relevant skills/experience from the tailored CV below (SQL, Python, BI dashboards, predictive modeling, AI workflows, Shufersal, Montara, independent work) without inventing anything.`,
+    `3. Authentic personal closing (2-3 plain, genuine sentences): mention naturally that after working in an enterprise company (Shufersal), a startup (Montara), and independently, he recently got married and is now intentionally looking for a stable, well-structured, long-term role where he can invest himself, contribute to the team, and grow professionally.`,
+    `4. Simple sign-off.`,
+    ``,
+    `PERSONAL NOTE STRUCTURE ("personal_note", 2-4 crisp sentences, max 500 chars):`,
+    `- Casual-professional, direct, and human (for "Note to hiring manager" / application form boxes).`,
+    `- One punchy sentence connecting his concrete Data Analytics fit to ${params.title} at ${params.company}, plus one genuine sentence about recently getting married and looking to join a solid team for a stable, long-term chapter.`,
+    ``,
+    `Target Role: ${params.title} at ${params.company}`,
+    ``,
+    `Tailored CV Facts (source of truth — never invent employers or metrics):`,
+    cvHighlights,
+    ``,
+    `Job Description:`,
+    params.jobDescription.slice(0, 8000),
+  ].join('\n');
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      cover_letter: { type: Type.STRING },
+      personal_note: { type: Type.STRING },
+    },
+    required: ['cover_letter', 'personal_note'],
+  };
+
+  const rawText = await generateJsonWithFallback(
+    ai,
+    basePrompt,
+    {
+      temperature: 0.35,
+      responseMimeType: 'application/json',
+      responseSchema,
+    },
+    TAILORING_MODELS,
+    18000,
+  );
+
+  let parsed = coverLetterResponseSchema.parse(parseJsonText(rawText));
+  let check = validateLetterContent({
+    coverLetter: parsed.cover_letter,
+    personalNote: parsed.personal_note,
+    language: params.language,
+  });
+
+  // One automatic rewrite pass if any AI cliché or language check slipped through
+  if (!check.valid) {
+    const repairPrompt = [
+      `Rewrite the cover_letter and personal_note below to fix these issues: ${check.errors.join('; ')}.`,
+      `Keep the exact same concrete facts (Shufersal, Montara, independent projects, recently married looking for a stable, well-structured, long-term role), keep it strictly ${isHe ? 'in masculine first-person Hebrew' : 'in plain grounded English'}, and remove ALL generic AI clichés.`,
+      ``,
+      `Draft cover_letter:\n${parsed.cover_letter}`,
+      ``,
+      `Draft personal_note:\n${parsed.personal_note}`,
+    ].join('\n');
+
+    const repairedRaw = await generateJsonWithFallback(
+      ai,
+      repairPrompt,
+      {
+        temperature: 0.2,
+        responseMimeType: 'application/json',
+        responseSchema,
+      },
+      TAILORING_MODELS,
+      16000,
+    );
+    parsed = coverLetterResponseSchema.parse(parseJsonText(repairedRaw));
+    check = validateLetterContent({
+      coverLetter: parsed.cover_letter,
+      personalNote: parsed.personal_note,
+      language: params.language,
+    });
+    if (!check.valid) {
+      throw new Error(`Cover letter validation failed: ${check.errors.join('; ')}`);
+    }
+  }
+
+  return {
+    coverLetter: parsed.cover_letter.trim(),
+    personalNote: parsed.personal_note.trim(),
   };
 }

@@ -14,6 +14,7 @@ import {
   RefreshCw,
   AlertTriangle,
 } from 'lucide-react';
+import { CoverLetterPanel } from './CoverLetterPanel';
 import type { JobRecord, JobStatus } from '@/lib/types';
 
 interface JobCardProps {
@@ -143,6 +144,11 @@ export function JobCard({
             >
               {lang.toUpperCase()}
             </span>
+            {job.input_type === 'text' && (
+              <span className="inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                Pasted Text
+              </span>
+            )}
             {isFailedValidation && (
               <span className="inline-flex items-center gap-1 rounded-md bg-rose-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-800 dark:bg-rose-950/70 dark:text-rose-300">
                 <AlertTriangle className="h-3 w-3" />
@@ -300,17 +306,22 @@ export function JobCard({
         )}
       </div>
 
+      {/* Cover Letter & Personal Note Generator (PDF + Copy) */}
+      <CoverLetterPanel job={job} onJobUpdated={onJobUpdated} />
+
       {/* Job Workflow Actions */}
-      <div className="mt-2.5 grid grid-cols-2 gap-2">
-        <a
-          href={job.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 transition hover:bg-slate-50 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
-        >
-          <ExternalLink className="h-4 w-4 shrink-0" />
-          <span>Open Job Page</span>
-        </a>
+      <div className={`mt-2.5 grid ${job.url ? 'grid-cols-2' : 'grid-cols-1'} gap-2`}>
+        {job.url && (
+          <a
+            href={job.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-800 transition hover:bg-slate-50 active:scale-[0.98] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+          >
+            <ExternalLink className="h-4 w-4 shrink-0" />
+            <span>Open Job Page</span>
+          </a>
+        )}
 
         <div className="flex gap-1.5">
           {!isFailedValidation && (

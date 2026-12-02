@@ -9,22 +9,25 @@ import {
   Trash2,
   Radar,
   ExternalLink,
-  FileText,
   CheckCircle2,
   AlertCircle,
   Sheet,
   RefreshCw,
+  AlignLeft,
 } from 'lucide-react';
+import { JobCard } from './JobCard';
 import { MasterCvCard } from './MasterCvCard';
 import { ScanReportBox, mergeScanSummaries } from './ScanReportBox';
 import type {
   JobRecord,
+  JobStatus,
   MasterCvSlotsMap,
   ScanResultSummary,
   SourceRecord,
 } from '@/lib/types';
 
 interface QuickAddAndSourcesTabProps {
+  jobs: JobRecord[];
   sources: SourceRecord[];
   sheetUrl: string;
   masterSlots: MasterCvSlotsMap | null;
@@ -35,6 +38,8 @@ interface QuickAddAndSourcesTabProps {
     message?: string;
   }) => void;
   onJobAnalyzed: (job: JobRecord, alreadyExisted: boolean) => void;
+  onStatusChange: (jobId: string, status: JobStatus) => Promise<void>;
+  onJobUpdated: (updated: JobRecord) => void;
   onScanComplete: (summary: ScanResultSummary) => void;
   onSourcesChanged: () => Promise<void>;
   onSheetSynced: (sources: SourceRecord[]) => void;
@@ -56,19 +61,26 @@ function formatLastScanned(iso: string | null): string {
 }
 
 export function QuickAddAndSourcesTab({
+  jobs,
   sources,
   sheetUrl,
   masterSlots,
   serviceAccountEmail,
   onMasterSlotsUpdated,
   onJobAnalyzed,
+  onStatusChange,
+  onJobUpdated,
   onScanComplete,
   onSourcesChanged,
   onSheetSynced,
   onJumpToFeed,
 }: QuickAddAndSourcesTabProps) {
-  // Single Job URL analysis state
+  // Single Job submission state (Paste URL OR Paste Job Text)
+  const [inputMode, setInputMode] = useState<'url' | 'text'>('url');
   const [jobUrl, setJobUrl] = useState('');
+  const [rawJobText, setRawJobText] = useState('');
+  const [manualCompany, setManualCompany] = useState('');
+  const [manualTitle, setManualTitle] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [analyzedResult, setAnalyzedResult] = useState<{
@@ -97,30 +109,66 @@ export function QuickAddAndSourcesTab({
 
   async function handleAnalyzeSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!jobUrl.trim() || analyzing) return;
+    if (analyzing) return;
+    if (inputMode === 'url' && !jobUrl.trim()) return;
+    if (inputMode === 'text' && rawJobText.trim().length < 40) {
+      setAnalyzeError('Please paste at least 40 characters of the job description.');
+      return;
+    }
 
     setAnalyzing(true);
     setAnalyzeError(null);
     setAnalyzedResult(null);
 
     try {
+      const payload =
+        inputMode === 'url'
+          ? { mode: 'url', url: jobUrl.trim() }
+          : {
+              mode: 'text',
+              rawText: rawJobText.trim(),
+              company: manualCompany.trim() || undefined,
+              title: manualTitle.trim() || undefined,
+            };
+
       const res = await fetch('/api/jobs/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: jobUrl.trim() }),
+        body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => ({}));
+      const text = await res.text();
+      let data: { error?: string; job?: JobRecord; alreadyExisted?: boolean } = {};
+      try {
+        data = text
+          ? (JSON.parse(text) as {
+              error?: string;
+              job?: JobRecord;
+              alreadyExisted?: boolean;
+            })
+          : {};
+      } catch {
+        data = {};
+      }
 
-      if (!res.ok) {
-        setAnalyzeError(data.error || 'Failed to analyze job URL.');
+      if (!res.ok || !data.job) {
+        setAnalyzeError(data.error || `Failed to analyze job (${res.status}).`);
         return;
       }
 
-      setAnalyzedResult(data);
-      setJobUrl('');
+      setAnalyzedResult({
+        job: data.job,
+        alreadyExisted: Boolean(data.alreadyExisted),
+      });
+      if (inputMode === 'url') {
+        setJobUrl('');
+      } else {
+        setRawJobText('');
+        setManualCompany('');
+        setManualTitle('');
+      }
       onJobAnalyzed(data.job, Boolean(data.alreadyExisted));
     } catch {
-      setAnalyzeError('Network error while analyzing job URL.');
+      setAnalyzeError('Network error while analyzing job.');
     } finally {
       setAnalyzing(false);
     }
@@ -273,6 +321,10 @@ export function QuickAddAndSourcesTab({
     }
   }
 
+  const liveAnalyzedJob = analyzedResult
+    ? jobs.find((j) => j.id === analyzedResult.job.id) ?? analyzedResult.job
+    : null;
+
   return (
     <div className="space-y-5">
       {/* Section 0: Bilingual Master CV Upload & Live Google Docs Sync */}
@@ -282,41 +334,115 @@ export function QuickAddAndSourcesTab({
         onUpdated={onMasterSlotsUpdated}
       />
 
-      {/* Section 1: Paste Single Job URL */}
+      {/* Section 1: Add Job (Paste URL OR Paste Job Text) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/90">
-        <div className="mb-3 flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#003366]/10 text-[#003366] dark:bg-sky-500/15 dark:text-sky-400">
-            <Link2 className="h-4 w-4" />
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#003366]/10 text-[#003366] dark:bg-sky-500/15 dark:text-sky-400">
+              {inputMode === 'url' ? (
+                <Link2 className="h-4 w-4" />
+              ) : (
+                <AlignLeft className="h-4 w-4" />
+              )}
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Add Job Manually
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Persist to your feed, tailor 1-page CV &amp; generate cover letter
+              </p>
+            </div>
           </div>
-          <div>
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-              Paste Job URL
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Scrape, score &amp; tailor a 1-page CV immediately
-            </p>
+
+          <div className="flex rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-slate-700 dark:bg-slate-950">
+            <button
+              type="button"
+              onClick={() => {
+                setInputMode('url');
+                setAnalyzeError(null);
+              }}
+              className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                inputMode === 'url'
+                  ? 'bg-white text-[#003366] shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              Paste URL
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setInputMode('text');
+                setAnalyzeError(null);
+              }}
+              className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                inputMode === 'text'
+                  ? 'bg-white text-[#003366] shadow-sm dark:bg-slate-800 dark:text-sky-300'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              Paste Job Text
+            </button>
           </div>
         </div>
 
         <form onSubmit={handleAnalyzeSubmit} className="space-y-2.5">
-          <input
-            type="url"
-            required
-            value={jobUrl}
-            onChange={(e) => setJobUrl(e.target.value)}
-            placeholder="https://careers.company.com/jobs/data-analyst..."
-            className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 outline-none transition focus:border-[#003366] focus:bg-white focus:ring-2 focus:ring-[#003366]/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-sky-500 dark:focus:bg-slate-900"
-          />
+          {inputMode === 'url' ? (
+            <input
+              type="url"
+              required
+              value={jobUrl}
+              onChange={(e) => setJobUrl(e.target.value)}
+              placeholder="https://careers.company.com/jobs/data-analyst..."
+              className="h-12 w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 outline-none transition focus:border-[#003366] focus:bg-white focus:ring-2 focus:ring-[#003366]/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-sky-500 dark:focus:bg-slate-900"
+            />
+          ) : (
+            <div className="space-y-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={manualCompany}
+                  onChange={(e) => setManualCompany(e.target.value)}
+                  placeholder="Company (optional — auto-detected)"
+                  className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 outline-none transition focus:border-[#003366] focus:bg-white focus:ring-2 focus:ring-[#003366]/15 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-sky-500 dark:focus:bg-slate-900"
+                />
+                <input
+                  type="text"
+                  value={manualTitle}
+                  onChange={(e) => setManualTitle(e.target.value)}
+                  placeholder="Role Title (optional — auto-detected)"
+                  className="h-10 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 outline-none transition focus:border-[#003366] focus:bg-white focus:ring-2 focus:ring-[#003366]/15 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-sky-500 dark:focus:bg-slate-900"
+                />
+              </div>
+              <textarea
+                required
+                rows={6}
+                dir="auto"
+                value={rawJobText}
+                onChange={(e) => setRawJobText(e.target.value)}
+                placeholder="Paste the full job description here (English or Hebrew)..."
+                className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 text-xs leading-relaxed text-slate-900 outline-none transition focus:border-[#003366] focus:bg-white focus:ring-2 focus:ring-[#003366]/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-sky-500 dark:focus:bg-slate-900"
+              />
+            </div>
+          )}
 
           <button
             type="submit"
-            disabled={analyzing || !jobUrl.trim()}
+            disabled={
+              analyzing ||
+              (inputMode === 'url'
+                ? !jobUrl.trim()
+                : rawJobText.trim().length < 40)
+            }
             className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#003366] px-4 text-sm font-semibold text-white transition hover:bg-[#004080] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
           >
             {analyzing ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                Scraping &amp; Tailoring CV...
+                {inputMode === 'url'
+                  ? 'Scraping & Tailoring CV...'
+                  : 'Detecting Language & Tailoring CV...'}
               </>
             ) : (
               <>
@@ -334,53 +460,35 @@ export function QuickAddAndSourcesTab({
           </div>
         )}
 
-        {analyzedResult && (
-          <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 dark:border-emerald-800/60 dark:bg-emerald-950/30">
-            <div className="flex items-start justify-between gap-2">
+        {liveAnalyzedJob && (
+          <div className="mt-4 space-y-2.5 border-t border-slate-100 pt-3.5 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
                 <span>
-                  {analyzedResult.alreadyExisted
+                  {analyzedResult?.alreadyExisted
                     ? 'Already in your tracker'
-                    : 'Tailored CV Ready!'}
+                    : liveAnalyzedJob.status === 'applied'
+                      ? 'Saved & Marked as Applied'
+                      : liveAnalyzedJob.status === 'archived'
+                        ? 'Saved & Archived'
+                        : 'Saved to Pending Review!'}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5">
-                <span
-                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                    analyzedResult.job.language === 'he'
-                      ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/70 dark:text-teal-300'
-                      : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300'
-                  }`}
-                >
-                  {(analyzedResult.job.language || 'en').toUpperCase()}
-                </span>
-                <span className="rounded-lg bg-white px-2 py-0.5 text-xs font-bold text-emerald-700 dark:bg-slate-900 dark:text-emerald-300">
-                  {analyzedResult.job.match_score}/10
-                </span>
-              </div>
-            </div>
-            <p className="mt-1 text-xs font-semibold text-slate-900 dark:text-white">
-              {analyzedResult.job.company} &mdash; {analyzedResult.job.title}
-            </p>
-            <div className="mt-2.5 flex gap-2">
-              <a
-                href={`/api/cv/${analyzedResult.job.id}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#003366] px-3 text-xs font-semibold text-white dark:bg-sky-600"
-              >
-                <FileText className="h-3.5 w-3.5" />
-                Preview PDF
-              </a>
               <button
                 type="button"
                 onClick={onJumpToFeed}
-                className="flex h-9 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                className="text-xs font-semibold text-[#003366] hover:underline dark:text-sky-400"
               >
-                View in Feed
+                View in Daily Feed &rarr;
               </button>
             </div>
+
+            <JobCard
+              job={liveAnalyzedJob}
+              onStatusChange={onStatusChange}
+              onJobUpdated={onJobUpdated}
+            />
           </div>
         )}
       </section>

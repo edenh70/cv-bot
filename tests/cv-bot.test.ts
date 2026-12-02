@@ -31,6 +31,7 @@ import {
   normalizeAndValidateUrl,
 } from '../lib/jina';
 import { prioritizeSourcesByPrompt } from '../lib/pipeline';
+import { analyzeRawJobText } from '../lib/pipeline';
 import { getDefaultMasterCvTemplate, MASTER_CV } from '../lib/master-cv';
 import { detectJobLanguage } from '../lib/language';
 import { fetchGoogleDocAsDocx, parseGoogleDocId } from '../lib/google-docs';
@@ -40,6 +41,11 @@ import {
   isGenericCareersRedirect,
 } from '../lib/job-liveness';
 import { resetOpenJobsBatch, retailorJobRow } from '../lib/job-reset';
+import {
+  buildLetterDocxBuffer,
+  generateLetterPdfBuffer,
+  validateLetterContent,
+} from '../lib/letter-pdf';
 import type { JobRecord, SourceRecord, TailoredCV, TailoringDiffMap } from '../lib/types';
 
 function makeValidMasterTailoredCv(): TailoredCV {
@@ -925,4 +931,261 @@ test('retailorJobRow and resetOpenJobsBatch update live jobs with latest templat
   assert.equal(storedRows[1].archive_reason, 'Job closed/expired');
   assert.equal(resetResult.rebuilt.length, 1);
   assert.equal(resetResult.rebuilt[0].language, 'he');
+});
+
+test('validateLetterContent rejects AI clichés and builds valid EN & HE RTL 1-page letter PDFs', async () => {
+  const slopCheck = validateLetterContent({
+    coverLetter:
+      'I am writing to express my keen interest in joining your dynamic environment and leveraging my extensive background.',
+    personalNote: 'Thrilled to apply for this synergy opportunity!',
+    language: 'en',
+  });
+  assert.equal(slopCheck.valid, false);
+  assert.ok(slopCheck.slopMatches.length >= 3);
+
+  const hebrewSlop = validateLetterContent({
+    coverLetter:
+      'שלום רב, בהתרגשות רבה אני פונה אליכם כדי להשתלב בסביבה דינמית ולתרום מניסיוני.',
+    personalNote: 'היי, אשמח להצטרף לצוות ולתרום מניסיוני הרב באנליטיקה.',
+    language: 'he',
+  });
+  assert.equal(hebrewSlop.valid, false);
+  assert.ok(hebrewSlop.slopMatches.includes('בהתרגשות רבה'));
+
+  const cleanEnCover = [
+    'Hi Similarweb team,',
+    '',
+    'I have spent over five years working as a Data Analyst across e-commerce at Shufersal, a product analytics startup at Montara, and independent consulting, building SQL pipelines, Python models, and Power BI/Tableau dashboards.',
+    '',
+    'After working across enterprise, startup, and freelance environments, I recently got married and am intentionally looking for a stable, well-structured, long-term role where I can invest myself, contribute to the team, and grow professionally.',
+    '',
+    'Best,',
+    'Eden Hadad',
+  ].join('\n');
+  const cleanEnNote =
+    'I bring 5+ years of SQL, Python, and BI analytics experience from Shufersal and Montara. Having recently gotten married, I am looking for a solid, long-term team where I can settle in and make a steady impact.';
+
+  assert.equal(
+    validateLetterContent({
+      coverLetter: cleanEnCover,
+      personalNote: cleanEnNote,
+      language: 'en',
+    }).valid,
+    true,
+  );
+
+  const cleanHeCover = [
+    'שלום רב,',
+    '',
+    'במהלך חמש השנים האחרונות עבדתי כ-Data Analyst בשופרסל, בסטארטאפ Montara ובפרויקטים עצמאיים, עם ניסיון מעשי ב-SQL, Python, Power BI ו-BigQuery.',
+    '',
+    'לאחר שצברתי ניסיון בחברה גדולה, בסטארטאפ וכעצמאי, התחתנתי לאחרונה ואני מחפש כעת תפקיד יציב, מסודר ולטווח ארוך שבו אוכל להשקיע, לתרום לצוות ולהתפתח מקצועית.',
+    '',
+    'בברכה,',
+    'עדן חדד',
+  ].join('\n');
+  const cleanHeNote =
+    'שלום, אני מביא איתי מעל 5 שנות ניסיון ב-SQL, Python ו-BI משופרסל ומ-Montara. התחתנתי לאחרונה ואני מחפש כעת צוות יציב ומסודר להשתלב בו לטווח ארוך.';
+
+  assert.equal(
+    validateLetterContent({
+      coverLetter: cleanHeCover,
+      personalNote: cleanHeNote,
+      language: 'he',
+    }).valid,
+    true,
+  );
+
+  const heDocx = await buildLetterDocxBuffer({
+    docType: 'cover_letter',
+    language: 'he',
+    bodyText: cleanHeCover,
+    candidateName: 'עדן חדד',
+    company: 'בנק לאומי',
+    title: 'דאטה אנליסט',
+  });
+  assert.equal(heDocx[0], 0x50);
+  assert.equal(heDocx[1], 0x4b);
+
+  const heZip = await JSZip.loadAsync(heDocx);
+  const heXml = await heZip.file('word/document.xml')!.async('string');
+  assert.ok(heXml.includes('<w:bidi/>'));
+  assert.ok(heXml.includes('<w:rtl/>'));
+  const heExtracted = (await mammoth.extractRawText({ buffer: heDocx })).value;
+  assert.ok(heExtracted.includes('התחתנתי לאחרונה'));
+  assert.ok(heExtracted.includes('Power BI'));
+
+  const onePagePdf = await makeTestPdfBuffer(1);
+  const pdfResult = await generateLetterPdfBuffer({
+    docType: 'personal_note',
+    language: 'en',
+    bodyText: cleanEnNote,
+    candidateName: 'Eden Hadad',
+    company: 'Similarweb',
+    title: 'Senior Data Analyst',
+    convertDocxToPdfFn: async () => onePagePdf,
+  });
+  assert.ok(pdfResult.subarray(0, 5).toString('latin1').startsWith('%PDF-'));
+});
+
+test('analyzeRawJobText persists Hebrew and English pasted jobs with url=null and retailorJobRow handles pasted jobs', async () => {
+  const { buffer: enBuffer, master: enMaster, summary: enSummary } =
+    await makeSampleDocxFixture();
+  const { buffer: heBuffer, master: heMaster, summary: heSummary } =
+    await makeHebrewRtlDocxFixture();
+  const onePagePdf = await makeTestPdfBuffer(1);
+
+  const insertedRows: Array<Record<string, unknown>> = [];
+  const mockSupabase = {
+    from: () => {
+      let inserted: Record<string, unknown> | null = null;
+      let targetId: string | null = null;
+      let pendingUpdate: Record<string, unknown> | null = null;
+
+      const chain = {
+        insert: (payload: Record<string, unknown>) => {
+          inserted = {
+            id: `00000000-0000-4000-8000-00000000000${insertedRows.length + 1}`,
+            created_at: new Date().toISOString(),
+            applied_at: null,
+            archive_reason: null,
+            cover_letter_text: null,
+            personal_note_text: null,
+            cover_letter_updated_at: null,
+            ...payload,
+          };
+          insertedRows.push(inserted);
+          return chain;
+        },
+        update: (payload: Record<string, unknown>) => {
+          pendingUpdate = payload;
+          return chain;
+        },
+        eq: (_col: string, val: string) => {
+          targetId = val;
+          if (pendingUpdate) {
+            const found = insertedRows.find((r) => r.id === val);
+            if (found) Object.assign(found, pendingUpdate);
+          }
+          return chain;
+        },
+        select: () => chain,
+        single: async () => {
+          const row =
+            inserted ?? insertedRows.find((r) => r.id === targetId) ?? null;
+          return { data: row ? { ...row } : null, error: null };
+        },
+      };
+      return chain;
+    },
+  };
+
+  type SupaArg = NonNullable<Parameters<typeof analyzeRawJobText>[0]['deps']>['supabase'];
+
+  // 1. Pasted Hebrew tech JD
+  const heRes = await analyzeRawJobText({
+    rawText:
+      'דרוש/ה Data Analyst לצוות הנתונים של החברה בתל אביב. ניסיון מוכח ב-SQL, Python, Power BI וניתוח משפכים עסקיים.',
+    deps: {
+      supabase: mockSupabase as unknown as SupaArg,
+      getMasterTemplateFn: async (lang) => {
+        assert.equal(lang, 'he');
+        return { template: heMaster, docxBuffer: heBuffer };
+      },
+      analyzeFn: async () => ({
+        company: 'TechIL',
+        title: 'Data Analyst',
+        match_score: 9,
+        summary_hebrew: 'משרת אנליסט נתונים בתל אביב עם SQL, Python ו-Power BI.',
+        changes_made: '- Adjusted Hebrew summary for TechIL',
+        replacements: {
+          [heSummary]:
+            'אנליסטית נתונים עם 5 שנות ניסיון בדשבורדים ב-Power BI, שאילתות SQL וניתוח מוצר.',
+        },
+        tailored_cv_json: heMaster,
+      }),
+      buildCvFn: async (p) =>
+        buildAndValidateTemplateCv({
+          ...p,
+          convertDocxToPdfFn: async () => onePagePdf,
+        }),
+    },
+  });
+
+  assert.equal(heRes.alreadyExisted, false);
+  assert.equal(heRes.job.input_type, 'text');
+  assert.equal(heRes.job.url, null);
+  assert.equal(heRes.job.language, 'he');
+  assert.equal(heRes.job.status, 'pending_review');
+
+  // 2. Pasted English JD
+  const enRes = await analyzeRawJobText({
+    rawText:
+      'We are hiring a Senior Product Data Analyst in Tel Aviv. Strong SQL, Python, Amplitude, and A/B testing experience required.',
+    companyHint: 'Acme Analytics',
+    titleHint: 'Senior Product Data Analyst',
+    deps: {
+      supabase: mockSupabase as unknown as SupaArg,
+      getMasterTemplateFn: async (lang) => {
+        assert.equal(lang, 'en');
+        return { template: enMaster, docxBuffer: enBuffer };
+      },
+      analyzeFn: async () => ({
+        company: 'Acme Analytics',
+        title: 'Senior Product Data Analyst',
+        match_score: 9,
+        summary_hebrew: 'משרת Product Data Analyst בתל אביב עם SQL, Python ו-A/B testing.',
+        changes_made: '- Emphasized product funnels in English summary',
+        replacements: {
+          [enSummary]:
+            'Data Analyst with a B.Sc. in Industrial Engineering and 5+ years driving product funnels and revenue.',
+        },
+        tailored_cv_json: enMaster,
+      }),
+      buildCvFn: async (p) =>
+        buildAndValidateTemplateCv({
+          ...p,
+          convertDocxToPdfFn: async () => onePagePdf,
+        }),
+    },
+  });
+
+  assert.equal(enRes.job.input_type, 'text');
+  assert.equal(enRes.job.url, null);
+  assert.equal(enRes.job.language, 'en');
+
+  // 3. Re-tailoring a pasted-text job (url === null) uses saved job_description cleanly
+  const storedHe = insertedRows[0] as unknown as JobRecord & { job_description: string };
+  const retailoredHe = await retailorJobRow(storedHe, {
+    supabase: mockSupabase as unknown as NonNullable<
+      Parameters<typeof retailorJobRow>[1]
+    >['supabase'],
+    deps: {
+      getMasterTemplateFn: async (lang) => ({
+        language: lang,
+        template: heMaster,
+        docxBuffer: heBuffer,
+      }),
+      analyzeFn: async () => ({
+        company: 'TechIL',
+        title: 'Data Analyst',
+        match_score: 10,
+        summary_hebrew: 'משרת אנליסט נתונים מעודכנת בתל אביב עם SQL ו-Power BI.',
+        changes_made: '- Re-tailored pasted job using saved job_description',
+        replacements: {
+          [heSummary]:
+            'אנליסטית נתונים עם 5 שנות ניסיון בדשבורדים ב-Power BI, שאילתות SQL וניתוח מוצר.',
+        },
+        tailored_cv_json: heMaster,
+      }),
+      buildCvFn: async (p) =>
+        buildAndValidateTemplateCv({
+          ...p,
+          convertDocxToPdfFn: async () => onePagePdf,
+        }),
+    },
+  });
+
+  assert.equal(retailoredHe.match_score, 10);
+  assert.equal(retailoredHe.language, 'he');
 });

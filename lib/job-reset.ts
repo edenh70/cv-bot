@@ -122,13 +122,23 @@ export async function retailorJobRow(
 
   let markdown = options?.overrideMarkdown?.trim() || '';
   if (!markdown) {
-    try {
-      markdown = await scrapeFn(existing.url);
-    } catch (err) {
+    if (!existing.url) {
       if (existing.job_description && existing.job_description.trim().length >= 40) {
         markdown = existing.job_description;
       } else {
-        throw err;
+        throw new Error(
+          'Cannot re-tailor pasted job without a saved job description.',
+        );
+      }
+    } else {
+      try {
+        markdown = await scrapeFn(existing.url);
+      } catch (err) {
+        if (existing.job_description && existing.job_description.trim().length >= 40) {
+          markdown = existing.job_description;
+        } else {
+          throw err;
+        }
       }
     }
   }
@@ -149,13 +159,17 @@ export async function retailorJobRow(
     );
   }
 
-  const analysis = await analyzeFn(existing.url, markdown, {
-    company: existing.company,
-    title: existing.title,
-    language,
-    masterTemplate: templateCtx.template,
-    tailorableBlocks: allowedBlocks,
-  });
+  const analysis = await analyzeFn(
+    existing.url || 'Pasted raw job description',
+    markdown,
+    {
+      company: existing.company,
+      title: existing.title,
+      language,
+      masterTemplate: templateCtx.template,
+      tailorableBlocks: allowedBlocks,
+    },
+  );
 
   const built = await buildCvFn({
     originalDocxBuffer: templateCtx.docxBuffer,
@@ -170,13 +184,21 @@ export async function retailorJobRow(
     },
   });
 
-  const updatePayload = buildUpdatePayload({
-    built,
-    analysis,
-    language,
-    jobDescription: markdown,
-    previousStatus: existing.status,
-  });
+  const updatePayload = {
+    ...buildUpdatePayload({
+      built,
+      analysis,
+      language,
+      jobDescription: markdown,
+      previousStatus: existing.status,
+    }),
+    ...(existing.language && existing.language !== language
+      ? {
+          cover_letter_pdf_base64: null,
+          personal_note_pdf_base64: null,
+        }
+      : {}),
+  };
 
   const { data: updated, error: updateError } = await supabase
     .from('jobs')
@@ -289,7 +311,13 @@ export async function resetOpenJobsBatch(options?: {
 
   for (const job of batch) {
     try {
-      const liveness = await checkLivenessFn(job.url);
+      const liveness: JobLivenessResult = job.url
+        ? await checkLivenessFn(job.url)
+        : {
+            alive: true,
+            markdown: job.job_description?.trim() || `${job.company} ${job.title}`,
+            finalUrl: '',
+          };
 
       if (liveness.alive === false) {
         if (!dryRun) {

@@ -1,5 +1,9 @@
 export type JobStatus = 'pending_review' | 'applied' | 'archived' | 'failed_validation';
 
+export type JobInputType = 'url' | 'text';
+
+export type LetterDocType = 'cover_letter' | 'personal_note';
+
 export type CvLanguage = 'en' | 'he';
 
 export type MasterCvSourceType = 'upload' | 'google_doc';
@@ -105,12 +109,16 @@ export interface JobRecord {
   source_id: string | null;
   company: string;
   title: string;
-  url: string;
+  url: string | null;
+  input_type?: JobInputType;
   match_score: number;
   summary_hebrew: string;
   changes_made: string;
   tailored_cv_json: TailoredCV;
   tailoring_diffs_json?: TailoringDiffMap | null;
+  cover_letter_text?: string | null;
+  personal_note_text?: string | null;
+  cover_letter_updated_at?: string | null;
   language?: CvLanguage;
   archive_reason?: string | null;
   status: JobStatus;
@@ -124,7 +132,7 @@ export interface ResetOpenJobsItemSummary {
   id: string;
   company: string;
   title: string;
-  url: string;
+  url: string | null;
   language?: CvLanguage;
   reason?: string;
 }

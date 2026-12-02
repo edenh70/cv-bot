@@ -604,7 +604,6 @@ export function DashboardShell() {
                         setJobs((prev) =>
                           prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)),
                         );
-                        showToast(`Re-tailored CV for ${updatedJob.company}`);
                       }}
                     />
                   ))
@@ -614,6 +613,7 @@ export function DashboardShell() {
 
             {activeTab === 'sources' && (
               <QuickAddAndSourcesTab
+                jobs={jobs}
                 sources={sources}
                 sheetUrl={sheetUrl}
                 masterSlots={masterSlots}
@@ -626,6 +626,12 @@ export function DashboardShell() {
                   }
                 }}
                 onJobAnalyzed={handleJobAnalyzed}
+                onStatusChange={handleStatusChange}
+                onJobUpdated={(updatedJob) => {
+                  setJobs((prev) =>
+                    prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)),
+                  );
+                }}
                 onScanComplete={handleScanComplete}
                 onSourcesChanged={() => loadData(false)}
                 onSheetSynced={(syncedSources) => {
@@ -644,6 +650,11 @@ export function DashboardShell() {
                 <AppliedHistoryTab
                   jobs={appliedJobs}
                   onStatusChange={handleStatusChange}
+                  onJobUpdated={(updatedJob) => {
+                    setJobs((prev) =>
+                      prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)),
+                    );
+                  }}
                 />
               </div>
             )}

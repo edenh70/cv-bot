@@ -10,11 +10,13 @@ import {
   Calendar,
   Loader2,
 } from 'lucide-react';
+import { CoverLetterPanel } from './CoverLetterPanel';
 import type { JobRecord, JobStatus } from '@/lib/types';
 
 interface AppliedHistoryTabProps {
   jobs: JobRecord[];
   onStatusChange: (jobId: string, status: JobStatus) => Promise<void>;
+  onJobUpdated?: (updated: JobRecord) => void;
 }
 
 function formatAppliedDate(iso: string | null, fallbackIso: string): string {
@@ -33,6 +35,7 @@ function formatAppliedDate(iso: string | null, fallbackIso: string): string {
 export function AppliedHistoryTab({
   jobs,
   onStatusChange,
+  onJobUpdated,
 }: AppliedHistoryTabProps) {
   const [restoringId, setRestoringId] = useState<string | null>(null);
 
@@ -90,6 +93,11 @@ export function AppliedHistoryTab({
                 >
                   {lang.toUpperCase()}
                 </span>
+                {job.input_type === 'text' && (
+                  <span className="inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    Pasted Text
+                  </span>
+                )}
               </div>
               <h3 className="mt-1 text-sm font-bold text-slate-900 dark:text-white">
                 {job.title}
@@ -129,16 +137,18 @@ export function AppliedHistoryTab({
               <FileText className="h-4 w-4" />
             </a>
 
-            <a
-              href={job.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Job Posting"
-              aria-label="Job Posting"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-            >
-              <ExternalLink className="h-4 w-4" />
-            </a>
+            {job.url && (
+              <a
+                href={job.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Job Posting"
+                aria-label="Job Posting"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              >
+                <ExternalLink className="h-4 w-4" />
+              </a>
+            )}
 
             <button
               type="button"
@@ -155,6 +165,8 @@ export function AppliedHistoryTab({
               )}
             </button>
           </div>
+
+          <CoverLetterPanel job={job} onJobUpdated={onJobUpdated} compact />
         </article>
         );
       })}

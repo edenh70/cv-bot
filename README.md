@@ -21,6 +21,18 @@ Mobile-first Next.js (App Router, TypeScript, Tailwind CSS) PWA deployed on Verc
      - Marks closed/expired/404/410/redirected postings as `archived` (`archive_reason: "Job closed/expired"`).
      - Wipes stale CV artifacts on live jobs and rebuilds fresh `.docx` + 1-page `.pdf` files using the bilingual pipeline.
 
+4. **Cover Letter & Personal Note Generator (PDF + Copy)**
+   - Available on every job card (Daily Feed, manually added jobs, and Applied History) via `POST /api/jobs/[id]/cover-letter` and `GET /api/jobs/[id]/cover-letter/pdf?type=cover_letter|personal_note`.
+   - Matches the job's language (`en` or masculine first-person `he`) with strict anti-AI-slop filtering (`lib/letter-pdf.ts`) and clean RTL/LTR 1-page PDF export.
+
+5. **Manual Job Input (URL OR Raw Job Text) & Unified Persistence**
+   - In **Add & Sources**, toggle between `Paste URL` and `Paste Job Text` (with optional Company & Role Title hints).
+   - Both flows run through the same bilingual tailoring pipeline, persist to `public.jobs` (`input_type: 'url' | 'text'`, nullable `url`), and render a full job card with Applied tracking.
+
+## Database Migrations
+
+Run [20261202_cover_letter_and_raw_job_text.sql](supabase/migrations/20261202_cover_letter_and_raw_job_text.sql) in the Supabase SQL Editor if your database does not yet have `input_type`, nullable `url`, or the `cover_letter_*` / `personal_note_*` columns.
+
 ## Verification Commands
 
 ```bash

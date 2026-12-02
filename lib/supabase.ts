@@ -7,7 +7,7 @@ let cachedClient: SupabaseClient | null = null;
  * never transmit multi-hundred-KB tailored DOCX/PDF base64 blobs.
  */
 export const JOB_PUBLIC_COLUMNS =
-  'id, source_id, company, title, url, match_score, summary_hebrew, changes_made, tailored_cv_json, tailoring_diffs_json, language, archive_reason, status, validation_error, applied_at, updated_at, created_at';
+  'id, source_id, company, title, url, input_type, match_score, summary_hebrew, changes_made, tailored_cv_json, tailoring_diffs_json, cover_letter_text, personal_note_text, cover_letter_updated_at, language, archive_reason, status, validation_error, applied_at, updated_at, created_at';
 
 export function getSupabaseAdmin(): SupabaseClient {
   if (cachedClient) {

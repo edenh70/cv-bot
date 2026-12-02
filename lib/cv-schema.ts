@@ -122,6 +122,11 @@ export const uploadedCvParseResponseSchema = z.object({
   template: tailoredCVRawSchema,
 });
 
+export const coverLetterResponseSchema = z.object({
+  cover_letter: z.string().trim().min(80).max(2500),
+  personal_note: z.string().trim().min(30).max(800),
+});
+
 /**
  * Collapses whitespace/newlines and truncates cleanly at the last word boundary
  * so output is mathematically guaranteed to be <= maxLen characters.

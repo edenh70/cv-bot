@@ -16,10 +16,12 @@ import { getSupabaseAdmin, JOB_PUBLIC_COLUMNS } from './supabase';
 import type {
   CvLanguage,
   ExtractedJobCandidate,
+  JobInputType,
   JobRecord,
   ScannedSourceReport,
   ScanResultSummary,
   SourceRecord,
+  TailorableBlock,
   TailoredCV,
 } from './types';
 
@@ -124,56 +126,56 @@ export interface BilingualTemplateContext {
   docxBuffer: Buffer;
 }
 
-export async function analyzeSingleJobUrl(
-  rawUrl: string,
-  options?: {
-    sourceId?: string | null;
-    companyHint?: string;
-    titleHint?: string;
-    customPrompt?: string;
-    masterTemplate?: TailoredCV;
-    originalDocxBuffer?: Buffer;
-    templatesByLanguage?: Partial<Record<CvLanguage, BilingualTemplateContext>>;
-  },
-): Promise<{ job: JobRecord; alreadyExisted: boolean }> {
-  const url = normalizeAndValidateUrl(rawUrl);
-  const supabase = getSupabaseAdmin();
+export interface PipelineAnalysisDeps {
+  supabase?: ReturnType<typeof getSupabaseAdmin>;
+  getMasterTemplateFn?: (language: CvLanguage) => Promise<BilingualTemplateContext>;
+  extractBlocksFn?: (
+    docxBuffer: Buffer,
+    masterTemplate: TailoredCV,
+  ) => Promise<TailorableBlock[]>;
+  analyzeFn?: typeof analyzeAndTailorJob;
+  buildCvFn?: typeof buildAndValidateTemplateCv;
+}
 
-  const { data: existing, error: lookupError } = await supabase
-    .from('jobs')
-    .select(JOB_PUBLIC_COLUMNS)
-    .eq('url', url)
-    .maybeSingle();
+async function analyzeAndPersistJobDescription(params: {
+  inputType: JobInputType;
+  url: string | null;
+  markdown: string;
+  sourceId?: string | null;
+  companyHint?: string;
+  titleHint?: string;
+  customPrompt?: string;
+  masterTemplate?: TailoredCV;
+  originalDocxBuffer?: Buffer;
+  templatesByLanguage?: Partial<Record<CvLanguage, BilingualTemplateContext>>;
+  deps?: PipelineAnalysisDeps;
+}): Promise<{ job: JobRecord; alreadyExisted: boolean }> {
+  const supabase = params.deps?.supabase ?? getSupabaseAdmin();
+  const extractBlocksFn =
+    params.deps?.extractBlocksFn ?? extractTailorableBlocksFromDocx;
+  const analyzeFn = params.deps?.analyzeFn ?? analyzeAndTailorJob;
+  const buildCvFn = params.deps?.buildCvFn ?? buildAndValidateTemplateCv;
 
-  if (lookupError) {
-    throw new Error(`Database lookup failed: ${lookupError.message}`);
-  }
+  const language = detectJobLanguage(params.markdown, params.titleHint);
 
-  if (existing) {
-    return { job: existing as JobRecord, alreadyExisted: true };
-  }
+  let masterTemplate = params.masterTemplate;
+  let originalDocxBuffer = params.originalDocxBuffer;
 
-  const markdown = await scrapeUrlWithJina(url);
-  const language = detectJobLanguage(markdown, options?.titleHint);
-
-  let masterTemplate = options?.masterTemplate;
-  let originalDocxBuffer = options?.originalDocxBuffer;
-
-  const preloaded = options?.templatesByLanguage?.[language];
+  const preloaded = params.templatesByLanguage?.[language];
   if (preloaded) {
     masterTemplate = masterTemplate ?? preloaded.template;
     originalDocxBuffer = originalDocxBuffer ?? preloaded.docxBuffer;
   }
 
   if (!masterTemplate || !originalDocxBuffer) {
-    const active = await getMasterCvForLanguage(language, {
-      forceLiveSync: true,
-    });
+    const active = params.deps?.getMasterTemplateFn
+      ? await params.deps.getMasterTemplateFn(language)
+      : await getMasterCvForLanguage(language, { forceLiveSync: true });
     masterTemplate = masterTemplate ?? active.template;
     originalDocxBuffer = originalDocxBuffer ?? active.docxBuffer;
   }
 
-  const allowedBlocks = await extractTailorableBlocksFromDocx(
+  const allowedBlocks = await extractBlocksFn(
     originalDocxBuffer,
     masterTemplate,
   );
@@ -183,16 +185,20 @@ export async function analyzeSingleJobUrl(
     );
   }
 
-  const analysis = await analyzeAndTailorJob(url, markdown, {
-    company: options?.companyHint,
-    title: options?.titleHint,
-    customPrompt: options?.customPrompt,
-    language,
-    masterTemplate,
-    tailorableBlocks: allowedBlocks,
-  });
+  const analysis = await analyzeFn(
+    params.url || 'Pasted raw job description',
+    params.markdown,
+    {
+      company: params.companyHint,
+      title: params.titleHint,
+      customPrompt: params.customPrompt,
+      language,
+      masterTemplate,
+      tailorableBlocks: allowedBlocks,
+    },
+  );
 
-  const built = await buildAndValidateTemplateCv({
+  const built = await buildCvFn({
     originalDocxBuffer,
     masterTemplate,
     allowedBlocks,
@@ -210,7 +216,8 @@ export async function analyzeSingleJobUrl(
     source_id: string | null;
     company: string;
     title: string;
-    url: string;
+    url: string | null;
+    input_type: JobInputType;
     match_score: number;
     summary_hebrew: string;
     changes_made: string;
@@ -224,11 +231,12 @@ export async function analyzeSingleJobUrl(
     validation_error: string | null;
     updated_at: string;
   } = built.ok
-    ? {
-        source_id: options?.sourceId ?? null,
+      ? {
+        source_id: params.sourceId ?? null,
         company: analysis.company,
         title: analysis.title,
-        url,
+        url: params.url,
+        input_type: params.inputType,
         match_score: analysis.match_score,
         summary_hebrew: analysis.summary_hebrew,
         changes_made: analysis.changes_made,
@@ -237,16 +245,17 @@ export async function analyzeSingleJobUrl(
         tailored_docx_base64: built.docxBuffer.toString('base64'),
         tailored_pdf_base64: built.pdfBuffer.toString('base64'),
         language,
-        job_description: markdown.slice(0, 15000),
+        job_description: params.markdown.slice(0, 15000),
         status: 'pending_review',
         validation_error: null,
         updated_at: nowIso,
       }
-    : {
-        source_id: options?.sourceId ?? null,
+      : {
+        source_id: params.sourceId ?? null,
         company: analysis.company,
         title: analysis.title,
-        url,
+        url: params.url,
+        input_type: params.inputType,
         match_score: analysis.match_score,
         summary_hebrew: analysis.summary_hebrew,
         changes_made: analysis.changes_made,
@@ -255,7 +264,7 @@ export async function analyzeSingleJobUrl(
         tailored_docx_base64: null,
         tailored_pdf_base64: null,
         language,
-        job_description: markdown.slice(0, 15000),
+        job_description: params.markdown.slice(0, 15000),
         status: 'failed_validation',
         validation_error: built.validationError,
         updated_at: nowIso,
@@ -268,11 +277,11 @@ export async function analyzeSingleJobUrl(
     .single();
 
   if (insertError) {
-    if (insertError.code === '23505') {
+    if (insertError.code === '23505' && params.url) {
       const { data: raced } = await supabase
         .from('jobs')
         .select(JOB_PUBLIC_COLUMNS)
-        .eq('url', url)
+        .eq('url', params.url)
         .single();
       if (raced) {
         return { job: raced as JobRecord, alreadyExisted: true };
@@ -282,6 +291,100 @@ export async function analyzeSingleJobUrl(
   }
 
   return { job: inserted as JobRecord, alreadyExisted: false };
+}
+
+export async function analyzeSingleJobUrl(
+  rawUrl: string,
+  options?: {
+    sourceId?: string | null;
+    companyHint?: string;
+    titleHint?: string;
+    customPrompt?: string;
+    masterTemplate?: TailoredCV;
+    originalDocxBuffer?: Buffer;
+    templatesByLanguage?: Partial<Record<CvLanguage, BilingualTemplateContext>>;
+    deps?: PipelineAnalysisDeps;
+  },
+): Promise<{ job: JobRecord; alreadyExisted: boolean }> {
+  const url = normalizeAndValidateUrl(rawUrl);
+  const supabase = options?.deps?.supabase ?? getSupabaseAdmin();
+
+  const { data: existing, error: lookupError } = await supabase
+    .from('jobs')
+    .select(JOB_PUBLIC_COLUMNS)
+    .eq('url', url)
+    .maybeSingle();
+
+  if (lookupError) {
+    throw new Error(`Database lookup failed: ${lookupError.message}`);
+  }
+
+  if (existing) {
+    return { job: existing as JobRecord, alreadyExisted: true };
+  }
+
+  const markdown = await scrapeUrlWithJina(url);
+  return analyzeAndPersistJobDescription({
+    inputType: 'url',
+    url,
+    markdown,
+    sourceId: options?.sourceId,
+    companyHint: options?.companyHint,
+    titleHint: options?.titleHint,
+    customPrompt: options?.customPrompt,
+    masterTemplate: options?.masterTemplate,
+    originalDocxBuffer: options?.originalDocxBuffer,
+    templatesByLanguage: options?.templatesByLanguage,
+    deps: options?.deps,
+  });
+}
+
+export async function analyzeRawJobText(params: {
+  rawText: string;
+  companyHint?: string;
+  titleHint?: string;
+  optionalUrl?: string;
+  customPrompt?: string;
+  masterTemplate?: TailoredCV;
+  originalDocxBuffer?: Buffer;
+  deps?: PipelineAnalysisDeps;
+}): Promise<{ job: JobRecord; alreadyExisted: boolean }> {
+  const cleanedText = params.rawText.replace(/\r\n/g, '\n').trim();
+  if (cleanedText.length < 40) {
+    throw new Error(
+      'Please paste at least 40 characters of the job description.',
+    );
+  }
+
+  let normalizedUrl: string | null = null;
+  if (params.optionalUrl?.trim()) {
+    normalizedUrl = normalizeAndValidateUrl(params.optionalUrl);
+    const supabase = params.deps?.supabase ?? getSupabaseAdmin();
+    const { data: existing, error: lookupError } = await supabase
+      .from('jobs')
+      .select(JOB_PUBLIC_COLUMNS)
+      .eq('url', normalizedUrl)
+      .maybeSingle();
+
+    if (lookupError) {
+      throw new Error(`Database lookup failed: ${lookupError.message}`);
+    }
+    if (existing) {
+      return { job: existing as JobRecord, alreadyExisted: true };
+    }
+  }
+
+  return analyzeAndPersistJobDescription({
+    inputType: 'text',
+    url: normalizedUrl,
+    markdown: cleanedText.slice(0, 25000),
+    companyHint: params.companyHint?.trim() || undefined,
+    titleHint: params.titleHint?.trim() || undefined,
+    customPrompt: params.customPrompt,
+    masterTemplate: params.masterTemplate,
+    originalDocxBuffer: params.originalDocxBuffer,
+    deps: params.deps,
+  });
 }
 
 async function crawlSingleSource(
