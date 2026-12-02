@@ -36,6 +36,8 @@ const EXTRACTION_MODELS = Array.from(
       process.env.GEMINI_EXTRACTION_MODEL || 'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       process.env.GEMINI_MODEL || 'gemini-3.6-flash',
+      'gemini-3.5-flash',
+      'gemini-3.8-flash',
     ].filter(Boolean),
   ),
 );
@@ -46,11 +48,14 @@ const TAILORING_MODELS = Array.from(
       process.env.GEMINI_MODEL || 'gemini-3.6-flash',
       'gemini-3.5-flash',
       'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.8-flash',
     ].filter(Boolean),
   ),
 );
 
 const FALLBACK_STATUS_CODES = new Set([404, 408, 429, 500, 502, 503, 504]);
+const modelCooldownUntil = new Map<string, number>();
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -65,6 +70,11 @@ function getHttpStatus(error: unknown): number | undefined {
     const status = (error as { status?: unknown }).status;
     if (typeof status === 'number') return status;
   }
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const codeMatch = message.match(/"code"\s*:\s*(\d{3})/);
+  if (codeMatch) {
+    return parseInt(codeMatch[1], 10);
+  }
   return undefined;
 }
 
@@ -74,7 +84,66 @@ function isRetryableGeminiError(error: unknown): boolean {
     return true;
   }
   const message = error instanceof Error ? error.message : String(error ?? '');
-  return /DEADLINE_EXCEEDED|UNAVAILABLE|timeout|timed out|aborted/i.test(message);
+  return /RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|UNAVAILABLE|rate limit|quota|timeout|timed out|aborted/i.test(
+    message,
+  );
+}
+
+export function extractGeminiRetryDelaySeconds(error: unknown): number | null {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const retryInMatch = message.match(/Please retry in\s+([\d.]+)s/i);
+  if (retryInMatch) {
+    return Math.max(1, Math.ceil(parseFloat(retryInMatch[1])));
+  }
+  const retryDelayMatch = message.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (retryDelayMatch) {
+    return Math.max(1, parseInt(retryDelayMatch[1], 10));
+  }
+  return null;
+}
+
+export function formatGeminiError(error: unknown): Error {
+  const raw = error instanceof Error ? error.message : String(error ?? 'Gemini request failed.');
+  const status = getHttpStatus(error);
+
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate-limits/i.test(raw)) {
+    const retrySecs = extractGeminiRetryDelaySeconds(error);
+    const waitHint = retrySecs
+      ? `Please wait ~${retrySecs}s and try again.`
+      : 'Please wait about a minute and try again.';
+    return new Error(
+      `Gemini rate limit reached (Free Tier requests/min). ${waitHint}`,
+    );
+  }
+
+  if (status === 503 || /UNAVAILABLE|high demand/i.test(raw)) {
+    return new Error(
+      'Gemini AI is temporarily overloaded. Please retry in a few seconds.',
+    );
+  }
+
+  if (status === 504 || /DEADLINE_EXCEEDED|timed out|aborted/i.test(raw)) {
+    return new Error('Gemini AI request timed out. Please retry.');
+  }
+
+  return error instanceof Error ? error : new Error(raw);
+}
+
+function orderAvailableModels(models: string[]): string[] {
+  const now = Date.now();
+  const ready = models.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+  const cooling = models.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+  return ready.length > 0 ? [...ready, ...cooling] : models;
+}
+
+function recordModelCooldownIfRateLimited(model: string, error: unknown): void {
+  const status = getHttpStatus(error);
+  if (status === 429 || /RESOURCE_EXHAUSTED/i.test(error instanceof Error ? error.message : '')) {
+    const retrySecs = extractGeminiRetryDelaySeconds(error) ?? 55;
+    modelCooldownUntil.set(model, Date.now() + Math.min(90, retrySecs) * 1000);
+  } else if (status === 404) {
+    modelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
+  }
 }
 
 async function generateJsonWithFallback(
@@ -85,9 +154,10 @@ async function generateJsonWithFallback(
   timeoutMs = 18000,
 ): Promise<string | undefined> {
   let lastError: unknown;
+  const ordered = orderAvailableModels(models);
 
-  for (let i = 0; i < models.length; i++) {
-    const model = models[i];
+  for (let i = 0; i < ordered.length; i++) {
+    const model = ordered[i];
     try {
       const response = await ai.models.generateContent({
         model,
@@ -103,38 +173,20 @@ async function generateJsonWithFallback(
       return response.text;
     } catch (error) {
       lastError = error;
-      const hasNext = i < models.length - 1;
+      recordModelCooldownIfRateLimited(model, error);
+      const hasNext = i < ordered.length - 1;
       if (hasNext && isRetryableGeminiError(error)) {
         const status = getHttpStatus(error);
         console.warn(
-          `[gemini] Model ${model} failed (${status ?? 'timeout/err'}); falling back to ${models[i + 1]}`,
+          `[gemini] Model ${model} failed (${status ?? 'timeout/err'}); falling back to ${ordered[i + 1]}`,
         );
         continue;
       }
-      if (!hasNext && isRetryableGeminiError(error) && model !== 'gemini-3.5-flash-lite') {
-        await new Promise((r) => setTimeout(r, 800));
-        try {
-          const retryResp = await ai.models.generateContent({
-            model: 'gemini-3.5-flash-lite',
-            contents: prompt,
-            config: {
-              ...config,
-              httpOptions: {
-                ...(config.httpOptions ?? {}),
-                timeout: timeoutMs,
-              },
-            },
-          });
-          return retryResp.text;
-        } catch (retryErr) {
-          lastError = retryErr;
-        }
-      }
-      throw error;
+      throw formatGeminiError(error);
     }
   }
 
-  throw lastError;
+  throw formatGeminiError(lastError);
 }
 
 function parseJsonText(rawText: string | undefined): unknown {
@@ -325,9 +377,10 @@ export async function parseUploadedCvToTemplate(params: {
 
   let lastError: unknown;
   let rawJsonText: string | undefined;
+  const orderedParseModels = orderAvailableModels(TAILORING_MODELS);
 
-  for (let i = 0; i < TAILORING_MODELS.length; i++) {
-    const model = TAILORING_MODELS[i];
+  for (let i = 0; i < orderedParseModels.length; i++) {
+    const model = orderedParseModels[i];
     try {
       const response = await ai.models.generateContent({
         model,
@@ -388,22 +441,23 @@ export async function parseUploadedCvToTemplate(params: {
             },
             required: ['raw_text', 'template'],
           },
-          httpOptions: { timeout: 30000 },
+          httpOptions: { timeout: 22000 },
         },
       });
       rawJsonText = response.text;
       break;
     } catch (error) {
       lastError = error;
-      if (i < TAILORING_MODELS.length - 1 && isRetryableGeminiError(error)) {
+      recordModelCooldownIfRateLimited(model, error);
+      if (i < orderedParseModels.length - 1 && isRetryableGeminiError(error)) {
         continue;
       }
-      throw error;
+      throw formatGeminiError(error);
     }
   }
 
   if (!rawJsonText) {
-    throw lastError instanceof Error ? lastError : new Error('Failed to parse uploaded CV.');
+    throw lastError ? formatGeminiError(lastError) : new Error('Failed to parse uploaded CV.');
   }
 
   const parsedJson = parseJsonText(rawJsonText);

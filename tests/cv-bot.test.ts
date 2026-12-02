@@ -46,6 +46,10 @@ import {
   generateLetterPdfBuffer,
   validateLetterContent,
 } from '../lib/letter-pdf';
+import {
+  extractGeminiRetryDelaySeconds,
+  formatGeminiError,
+} from '../lib/gemini';
 import type { JobRecord, SourceRecord, TailoredCV, TailoringDiffMap } from '../lib/types';
 
 function makeValidMasterTailoredCv(): TailoredCV {
@@ -1188,4 +1192,16 @@ test('analyzeRawJobText persists Hebrew and English pasted jobs with url=null an
 
   assert.equal(retailoredHe.match_score, 10);
   assert.equal(retailoredHe.language, 'he');
+});
+
+test('formatGeminiError extracts retryDelay and turns raw 429 JSON into a clean user-friendly message', () => {
+  const raw429 = new Error(
+    '{"error":{"code":429,"message":"You exceeded your current quota... Please retry in 58.604247978s.","status":"RESOURCE_EXHAUSTED","details":[{"retryDelay":"58s"}]}}',
+  );
+  assert.equal(extractGeminiRetryDelaySeconds(raw429), 59);
+  const formatted = formatGeminiError(raw429);
+  assert.equal(
+    formatted.message,
+    'Gemini rate limit reached (Free Tier requests/min). Please wait ~59s and try again.',
+  );
 });

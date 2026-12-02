@@ -474,9 +474,9 @@ export function DashboardShell() {
                   </button>
 
                   {feedScanError && (
-                    <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                    <div className="mt-2.5 flex items-start gap-2 overflow-hidden rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                      <span>{feedScanError}</span>
+                      <span className="min-w-0 flex-1 break-words">{feedScanError}</span>
                     </div>
                   )}
 
@@ -529,9 +529,9 @@ export function DashboardShell() {
                 </div>
 
                 {resetError && (
-                  <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                  <div className="flex items-start gap-2 overflow-hidden rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
                     <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>{resetError}</span>
+                    <span className="min-w-0 flex-1 break-words">{resetError}</span>
                   </div>
                 )}
 

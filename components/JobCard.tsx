@@ -299,9 +299,9 @@ export function JobCard({
         )}
 
         {retailorError && (
-          <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+          <div className="mt-2 flex items-start gap-1.5 overflow-hidden rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>{retailorError}</span>
+            <span className="min-w-0 flex-1 break-words">{retailorError}</span>
           </div>
         )}
       </div>
